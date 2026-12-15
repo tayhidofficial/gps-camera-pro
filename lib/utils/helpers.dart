@@ -1,0 +1,39 @@
+const _alpha = '23456789CFGHJMPQRVWX';
+
+/// Open Location Code (Plus Code), 10 digits
+String plusCode(double lat, double lon) {
+  var la = ((lat.clamp(-90.0, 89.999999).toDouble() + 90) * 8000).floor();
+  var lo = (((lon + 180) % 360) * 8000).floor();
+  final lc = <String>[], oc = <String>[];
+  for (var i = 0; i < 5; i++) {
+    lc.insert(0, _alpha[la % 20]);
+    la ~/= 20;
+    oc.insert(0, _alpha[lo % 20]);
+    lo ~/= 20;
+  }
+  final b = StringBuffer();
+  for (var i = 0; i < 5; i++) {
+    if (i == 4) b.write('+');
+    b.write(lc[i]);
+    b.write(oc[i]);
+  }
+  return b.toString();
+}
+
+String compassName(double d) {
+  const n = ['North', 'Northeast', 'East', 'Southeast', 'South', 'Southwest', 'West', 'Northwest'];
+  return n[((((d % 360) + 360) % 360) / 45 + 0.5).floor() % 8];
+}
+
+String _dms(double v, String pos, String neg) {
+  final a = v.abs();
+  final d = a.floor();
+  final m = ((a - d) * 60).floor();
+  final s = ((a - d) * 60 - m) * 60;
+  return '$d°$m\'${s.toStringAsFixed(2)}"${v >= 0 ? pos : neg}';
+}
+
+/// format 0 = decimal degrees, 1 = degrees/minutes/seconds
+String fmtCoord(double lat, double lon, int format) => format == 1
+    ? '${_dms(lat, 'N', 'S')} ${_dms(lon, 'E', 'W')}'
+    : 'Lat ${lat.toStringAsFixed(6)}, Lon ${lon.toStringAsFixed(6)}';
