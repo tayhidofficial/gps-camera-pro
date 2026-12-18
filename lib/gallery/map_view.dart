@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:typed_data';
 import 'dart:math';
 import 'package:flutter/material.dart';
@@ -114,28 +113,6 @@ class GalleryMapView extends StatelessWidget {
       ),
     ]);
   }
-}
-
-/// Small preview dialog used when a map pin is tapped.
-void showPhotoPreview(BuildContext context, PhotoRecord r) {
-  showDialog(
-    context: context,
-    builder: (_) => Dialog(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        if (!r.isVideo)
-          Flexible(child: Image.file(File(r.path), cacheWidth: 720)),
-        Flexible(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(12),
-            child: Text(
-                '${r.name}\n${r.address}\n${r.date}\n'
-                '${r.lat.toStringAsFixed(6)}, ${r.lon.toStringAsFixed(6)}',
-                textAlign: TextAlign.center),
-          ),
-        ),
-      ]),
-    ),
-  );
 }
 
 /// One map tile: offline disk cache first, network fetch (auto-cached)

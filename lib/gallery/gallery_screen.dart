@@ -7,6 +7,7 @@ import '../models/models.dart';
 import '../services/device_service.dart';
 import '../services/pdf_service.dart';
 import '../services/store.dart';
+import '../utils/helpers.dart';
 import 'map_view.dart';
 
 class GalleryScreen extends StatefulWidget {
@@ -67,28 +68,44 @@ class _GalleryScreenState extends State<GalleryScreen> {
       ? _filtered
       : _items.where((e) => _sel.contains(e.path)).toList();
 
-  Future<void> _delete() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: Text('Delete ${_sel.length} item(s)?'),
-        content: const Text('This cannot be undone.'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(c, false),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(c, true),
-              child: const Text('Delete')),
-        ],
+  /// Opens the full-screen gallery-style viewer at [index] within
+  /// [items] (the currently filtered list, so swiping follows the
+  /// search/map context). No popup dialog anywhere in this flow.
+  Future<void> _openViewer(List<PhotoRecord> items, int index) async {
+    if (items.isEmpty) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => FullScreenViewer(
+        items: items,
+        initialIndex: index.clamp(0, items.length - 1),
+        onDelete: (r) async {
+          try {
+            await Store.remove([r]);
+            return true;
+          } catch (_) {
+            return false;
+          }
+        },
       ),
-    );
-    if (ok == true && mounted) {
-      try {
-        await Store.remove(_items.where((e) => _sel.contains(e.path)));
-      } catch (_) {}
+    ));
+    // Reflect any deletions made inside the viewer.
+    if (mounted) await _load();
+  }
+
+  Future<void> _delete() async {
+    final targets = _items.where((e) => _sel.contains(e.path)).toList();
+    if (targets.isEmpty) return;
+    try {
+      await Store.remove(targets);
       _sel.clear();
       await _load();
+      if (mounted) {
+        showTopMessage(context, 'Deleted ${targets.length} item(s)');
+      }
+    } catch (_) {
+      if (mounted) {
+        showTopMessage(context, 'Could not delete the selected item(s)',
+            error: true);
+      }
     }
   }
 
@@ -166,7 +183,10 @@ class _GalleryScreenState extends State<GalleryScreen> {
               : _mapMode
                   ? GalleryMapView(
                       items: _filtered,
-                      onTapPin: (r) => showPhotoPreview(context, r))
+                      onTapPin: (r) {
+                        final i = _filtered.indexWhere((e) => e.path == r.path);
+                        _openViewer(_filtered, i < 0 ? 0 : i);
+                      })
                   : _filtered.isEmpty
                       ? Center(
                           child:
@@ -197,59 +217,13 @@ class _GalleryScreenState extends State<GalleryScreen> {
                             final on = _sel.contains(r.path);
                             return GestureDetector(
                               onLongPress: () => _toggle(r.path),
-                              onTap: () async {
+                              onTap: () {
                                 if (_sel.isNotEmpty) {
                                   _toggle(r.path);
                                   return;
                                 }
-                                // Open in the phone's default gallery app;
-                                // fall back to the in-app preview if that fails.
-                                if (await DeviceService.openInGallery(r.path))
-                                  return;
-                                if (!context.mounted) return;
-                                showDialog(
-                                  context: context,
-                                  builder: (_) => Dialog(
-                                    child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Flexible(
-                                              child: r.isVideo
-                                                  ? const Padding(
-                                                      padding:
-                                                          EdgeInsets.all(32),
-                                                      child: Icon(
-                                                          Icons
-                                                              .play_circle_fill,
-                                                          size: 72))
-                                                  : InteractiveViewer(
-                                                      child: Image.file(
-                                                          File(r.path),
-                                                          cacheWidth: 1080))),
-                                          Flexible(
-                                            child: SingleChildScrollView(
-                                              padding: const EdgeInsets.all(12),
-                                              child: Text(
-                                                  '${r.address}\n${r.date}',
-                                                  textAlign: TextAlign.center),
-                                            ),
-                                          ),
-                                          Padding(
-                                            padding: const EdgeInsets.only(
-                                                bottom: 12),
-                                            child: FilledButton.icon(
-                                              onPressed: () =>
-                                                  DeviceService.openInGallery(
-                                                      r.path),
-                                              icon:
-                                                  const Icon(Icons.open_in_new),
-                                              label:
-                                                  const Text('Open in gallery'),
-                                            ),
-                                          ),
-                                        ]),
-                                  ),
-                                );
+                                // Direct full-screen gallery-style view.
+                                _openViewer(_filtered, i);
                               },
                               child: ClipRRect(
                                 borderRadius: BorderRadius.circular(10),
@@ -277,6 +251,295 @@ class _GalleryScreenState extends State<GalleryScreen> {
                             );
                           },
                         ),
+        ),
+      ]),
+    );
+  }
+}
+
+/// Full-screen gallery-style viewer: swipe between items, pinch to
+/// zoom photos, tap to show/hide the bars. Top bar carries share /
+/// open-in-gallery / delete; address + date sit in a bottom overlay.
+class FullScreenViewer extends StatefulWidget {
+  final List<PhotoRecord> items;
+  final int initialIndex;
+
+  /// Deletes the record from storage; returns false on failure.
+  final Future<bool> Function(PhotoRecord) onDelete;
+  const FullScreenViewer(
+      {super.key,
+      required this.items,
+      required this.initialIndex,
+      required this.onDelete});
+
+  @override
+  State<FullScreenViewer> createState() => _FullScreenViewerState();
+}
+
+class _FullScreenViewerState extends State<FullScreenViewer> {
+  late final List<PhotoRecord> _items = List.of(widget.items);
+  late int _index = widget.initialIndex;
+  late final PageController _pages =
+      PageController(initialPage: widget.initialIndex);
+  bool _chrome = true;
+  bool _busy = false;
+
+  PhotoRecord get _current => _items[_index];
+
+  @override
+  void dispose() {
+    _pages.dispose();
+    super.dispose();
+  }
+
+  Future<void> _share() async {
+    try {
+      await Share.shareXFiles([XFile(_current.path)]);
+    } catch (_) {
+      if (mounted) {
+        showTopMessage(context, 'Could not share this file', error: true);
+      }
+    }
+  }
+
+  Future<void> _openInGallery() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final ok = await DeviceService.openInGallery(_current.path);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (!ok) {
+      showTopMessage(context, 'Could not open in the gallery app', error: true);
+    }
+  }
+
+  Future<void> _deleteCurrent() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final target = _current;
+    final ok = await widget.onDelete(target);
+    if (!mounted) return;
+    if (!ok) {
+      setState(() => _busy = false);
+      showTopMessage(context, 'Could not delete this file', error: true);
+      return;
+    }
+    _items.removeAt(_index);
+    if (_items.isEmpty) {
+      Navigator.of(context).pop();
+      return;
+    }
+    if (_index >= _items.length) _index = _items.length - 1;
+    setState(() => _busy = false);
+    // PageView keeps its old offset after a removal; snap to _index.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _pages.hasClients) _pages.jumpToPage(_index);
+    });
+    showTopMessage(context, 'Deleted ${target.name}');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_items.isEmpty) return const Scaffold(backgroundColor: Colors.black);
+    final r = _current;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(fit: StackFit.expand, children: [
+        GestureDetector(
+          onTap: () => setState(() => _chrome = !_chrome),
+          child: PageView.builder(
+            controller: _pages,
+            itemCount: _items.length,
+            onPageChanged: (i) => setState(() => _index = i),
+            itemBuilder: (_, i) {
+              final item = _items[i];
+              return item.isVideo
+                  ? _VideoPlaceholder(onOpen: _openInGallery)
+                  : _ZoomableImage(path: item.path);
+            },
+          ),
+        ),
+        if (_chrome) ...[
+          // Top bar: back, name/counter, share, open-in-gallery, delete.
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: Container(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.black54, Colors.transparent]),
+              ),
+              child: SafeArea(
+                bottom: false,
+                child: Row(children: [
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back, color: Colors.white),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(r.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600)),
+                        Text('${_index + 1} / ${_items.length}',
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 12)),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Share',
+                    icon: const Icon(Icons.share, color: Colors.white),
+                    onPressed: _busy ? null : _share,
+                  ),
+                  IconButton(
+                    tooltip: 'Open in gallery',
+                    icon: const Icon(Icons.open_in_new, color: Colors.white),
+                    onPressed: _busy ? null : _openInGallery,
+                  ),
+                  IconButton(
+                    tooltip: 'Delete',
+                    icon: const Icon(Icons.delete_outline, color: Colors.white),
+                    onPressed: _busy ? null : _deleteCurrent,
+                  ),
+                ]),
+              ),
+            ),
+          ),
+          // Bottom info overlay: address, date, coordinates, note.
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: Container(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
+                    colors: [Colors.black54, Colors.transparent]),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 24, 16, 14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (r.address.isNotEmpty)
+                        Text(r.address,
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 15)),
+                      Text(
+                        [
+                          if (r.date.isNotEmpty) r.date,
+                          if (r.lat != 0 || r.lon != 0)
+                            '${r.lat.toStringAsFixed(6)}, '
+                                '${r.lon.toStringAsFixed(6)}',
+                        ].join('  •  '),
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 13),
+                      ),
+                      if (r.note.trim().isNotEmpty)
+                        Text(r.note.trim(),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 13)),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ]),
+    );
+  }
+}
+
+/// Pinch-zoomable photo. Panning is only enabled once zoomed in, so
+/// horizontal swipes at 1x still turn the PageView page.
+class _ZoomableImage extends StatefulWidget {
+  final String path;
+  const _ZoomableImage({required this.path});
+
+  @override
+  State<_ZoomableImage> createState() => _ZoomableImageState();
+}
+
+class _ZoomableImageState extends State<_ZoomableImage> {
+  final _transform = TransformationController();
+  bool _zoomed = false;
+
+  @override
+  void dispose() {
+    _transform.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return InteractiveViewer(
+      transformationController: _transform,
+      minScale: 1,
+      maxScale: 5,
+      panEnabled: _zoomed,
+      onInteractionUpdate: (_) {
+        final zoomed = _transform.value.getMaxScaleOnAxis() > 1.01;
+        if (zoomed != _zoomed) setState(() => _zoomed = zoomed);
+      },
+      onInteractionEnd: (_) {
+        final zoomed = _transform.value.getMaxScaleOnAxis() > 1.01;
+        if (zoomed != _zoomed) setState(() => _zoomed = zoomed);
+      },
+      child: Center(
+        child: Image.file(
+          File(widget.path),
+          fit: BoxFit.contain,
+          errorBuilder: (_, __, ___) => const Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.broken_image_outlined,
+                  color: Colors.white54, size: 64),
+              SizedBox(height: 8),
+              Text('Could not load this image',
+                  style: TextStyle(color: Colors.white70)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Videos play in the phone's gallery app; the viewer shows a
+/// placeholder with a direct open action.
+class _VideoPlaceholder extends StatelessWidget {
+  final VoidCallback onOpen;
+  const _VideoPlaceholder({required this.onOpen});
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        const Icon(Icons.play_circle_fill, color: Colors.white, size: 84),
+        const SizedBox(height: 12),
+        const Text('Video', style: TextStyle(color: Colors.white70)),
+        const SizedBox(height: 16),
+        FilledButton.icon(
+          onPressed: onOpen,
+          icon: const Icon(Icons.open_in_new),
+          label: const Text('Open in gallery'),
         ),
       ]),
     );
