@@ -152,7 +152,7 @@ class StampService {
             text: rows[i].$2,
             style:
                 TextStyle(color: textColor, fontSize: fontSize, height: 1.3)),
-        textDirection: TextDirection.ltr,
+        textDirection: ui.TextDirection.ltr,
         maxLines: cap,
         ellipsis: '…',
       )..layout(maxWidth: max(textW, 50));
@@ -183,7 +183,7 @@ class StampService {
                   fontSize: size,
                   fontWeight: bold ? FontWeight.bold : FontWeight.normal,
                   height: 1.25)),
-          textDirection: TextDirection.ltr,
+          textDirection: ui.TextDirection.ltr,
           maxLines: maxLines,
           ellipsis: maxLines == null ? null : '…',
           // Callers may compute a negative width when fixed columns
@@ -207,7 +207,7 @@ class StampService {
             text: String.fromCharCode(ic.codePoint),
             style: TextStyle(
                 fontSize: size, fontFamily: ic.fontFamily, color: color)),
-        textDirection: TextDirection.ltr,
+        textDirection: ui.TextDirection.ltr,
       )
         ..layout()
         ..paint(c, o);
@@ -387,8 +387,7 @@ class StampService {
             (Icons.thermostat, '${d.temp!.toStringAsFixed(2)}° C'),
           if (s.showCompass)
             (Icons.explore, '${d.heading.round()}° ${compassShort(d.heading)}'),
-          if (s.showSensor)
-            (Icons.attraction, '${d.mag.toStringAsFixed(2)} µT'),
+          if (s.showSensor) (Icons.explore, '${d.mag.toStringAsFixed(2)} µT'),
         ];
         final rightW = rightItems.isEmpty ? 0.0 : min(185 * k, pw * 0.24);
         final panelX2 = px + (mapW > 0 ? mapW + gap : 0);
@@ -579,8 +578,7 @@ class StampService {
           if (s.showAltitude) (Icons.terrain, '${d.alt.round()} m'),
           if (s.showWeather && d.temp != null)
             (Icons.thermostat, '${d.temp!.toStringAsFixed(2)}° C'),
-          if (s.showSensor)
-            (Icons.attraction, '${d.mag.toStringAsFixed(2)} µT'),
+          if (s.showSensor) (Icons.explore, '${d.mag.toStringAsFixed(2)} µT'),
           if (s.showWeather && d.wind != null)
             (Icons.air, '${d.wind!.toStringAsFixed(2)} km/h'),
           if (s.showWeather && d.hum != null)
@@ -771,7 +769,7 @@ class StampService {
                   color: Colors.white,
                   fontSize: 11 * k,
                   backgroundColor: const Color.fromRGBO(0, 0, 0, 0.45))),
-          textDirection: TextDirection.ltr,
+          textDirection: ui.TextDirection.ltr,
           maxLines: 1,
           ellipsis: '…',
         )..layout(maxWidth: max(mapSize - 8 * k, 8.0));
@@ -808,7 +806,7 @@ class StampService {
                 : accent,
           ),
         ),
-        textDirection: TextDirection.ltr,
+        textDirection: ui.TextDirection.ltr,
       )..layout();
       iconTp.paint(c, Offset(rowsX, y + (lineH - iconS) / 2 - 2 * k));
       painters[i].paint(c,
@@ -837,7 +835,7 @@ class StampService {
               color: accent,
             ),
           ),
-          textDirection: TextDirection.ltr,
+          textDirection: ui.TextDirection.ltr,
         )..layout();
         iconTp.paint(c, Offset(chipX + 10 * k, chipY + (chipH - 26 * k) / 2));
         final valueTp = TextPainter(
@@ -848,7 +846,7 @@ class StampService {
                   fontSize: 21 * k,
                   fontWeight: FontWeight.bold,
                   height: 1.1)),
-          textDirection: TextDirection.ltr,
+          textDirection: ui.TextDirection.ltr,
           maxLines: 1,
           ellipsis: '…',
         )..layout(maxWidth: max(chipW - 46 * k, 8.0));
@@ -858,7 +856,7 @@ class StampService {
               text: chip.$3,
               style: TextStyle(
                   color: subTextColor, fontSize: 15 * k, height: 1.1)),
-          textDirection: TextDirection.ltr,
+          textDirection: ui.TextDirection.ltr,
           maxLines: 1,
           ellipsis: '…',
         )..layout(maxWidth: max(chipW - 46 * k, 8.0));
