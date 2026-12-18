@@ -388,7 +388,7 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
               const SizedBox(height: 16),
               if (s.showCompass) iconLine(Icons.explore, '135° SE'),
               const SizedBox(height: 16),
-              if (s.showSensor) iconLine(Icons.attraction, '42.50 µT'),
+              if (s.showSensor) iconLine(Icons.explore, '42.50 µT'),
             ]),
       ]);
     } else if (tpl == 5) {
@@ -527,7 +527,7 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
               Wrap(spacing: 10, runSpacing: 3, children: [
                 if (s.showAltitude) iconLine(Icons.terrain, '15 m'),
                 if (s.showWeather) iconLine(Icons.thermostat, '28.00° C'),
-                if (s.showSensor) iconLine(Icons.attraction, '42.50 µT'),
+                if (s.showSensor) iconLine(Icons.explore, '42.50 µT'),
                 if (s.showWeather) iconLine(Icons.air, '9.00 km/h'),
                 if (s.showWeather) iconLine(Icons.water_drop, '62%'),
                 if (s.showWeather) iconLine(Icons.speed, '1012 hpa'),
