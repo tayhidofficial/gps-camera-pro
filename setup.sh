@@ -4,13 +4,15 @@ set -e
 [ -d android ] || flutter create --org com.gpscamerapro --project-name gps_camera_pro .
 rm -rf test
 M=android/app/src/main/AndroidManifest.xml
-if ! grep -q "ACCESS_FINE_LOCATION" $M; then
-  sed -i 's|<application|<uses-permission android:name="android.permission.CAMERA"/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO"/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>\n    <uses-permission android:name="android.permission.INTERNET"/>\n    <application|' $M
-  sed -i 's|android:label="[^"]*"|android:label="GPS Camera Pro"|' $M
-fi
-if ! grep -q "RECORD_AUDIO" $M; then
-  sed -i 's|<application|<uses-permission android:name="android.permission.RECORD_AUDIO"/>\n    <application|' $M
-fi
+# Each permission ensured separately: a partially-patched manifest
+# (e.g. only ACCESS_FINE_LOCATION present) still gets the rest,
+# and re-runs never duplicate an entry.
+for PERM in CAMERA RECORD_AUDIO ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION INTERNET; do
+  if ! grep -q "android.permission.$PERM\"" $M; then
+    sed -i "s|<application|<uses-permission android:name=\"android.permission.$PERM\"/>\n    <application|" $M
+  fi
+done
+sed -i 's|android:label="[^"]*"|android:label="GPS Camera Pro"|' $M
 
 # Safety net: plugins compiled against an old Android API get compileSdk 35
 mkdir -p ~/.gradle/init.d
@@ -33,25 +35,72 @@ gradle.afterProject { p ->
 }
 GRADLE
 
-# Volume-button actions: intercept volume keys in MainActivity and forward to Flutter.
-# Mode 0 = capture photo, 1 = control volume (system default), 2 = zoom control.
+# FileProvider (open photos/videos in the default gallery app) + file_paths.
+# Idempotent: safe on already-generated projects.
+mkdir -p android/app/src/main/res/xml
+cat > android/app/src/main/res/xml/file_paths.xml <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
+    <external-files-path name="external_files" path="." />
+    <external-cache-path name="external_cache" path="." />
+    <external-path name="external" path="." />
+</paths>
+XML
+if ! grep -qi "fileprovider" $M; then
+  python3 - "$M" <<'PYEOF'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+provider = (
+    '        <provider\n'
+    '            android:name="androidx.core.content.FileProvider"\n'
+    '            android:authorities="${applicationId}.fileprovider"\n'
+    '            android:exported="false"\n'
+    '            android:grantUriPermissions="true">\n'
+    '            <meta-data\n'
+    '                android:name="android.support.FILE_PROVIDER_PATHS"\n'
+    '                android:resource="@xml/file_paths" />\n'
+    '        </provider>\n'
+)
+if 'fileprovider' not in s.lower() and '</application>' in s:
+    s = s.replace('</application>', provider + '    </application>', 1)
+    open(path, 'w').write(s)
+PYEOF
+fi
+
+# Volume-button actions + device helpers (shutter sound / ringer mode /
+# open in default gallery), implemented in MainActivity.
+# Volume mode 0 = capture photo, 1 = control volume (system default), 2 = zoom.
 MAIN_KT=$(find android/app/src/main/kotlin -name MainActivity.kt | head -1)
 if [ -n "$MAIN_KT" ]; then
   PKG=$(grep -m1 '^package ' "$MAIN_KT" | awk '{print $2}')
   cat > "$MAIN_KT" <<KOTLIN
 package $PKG
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.media.AudioManager
+import android.media.MediaActionSound
 import android.view.KeyEvent
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterActivity() {
     private var volumeMode = 1
     private var channel: MethodChannel? = null
+    private var pickResult: MethodChannel.Result? = null
+    private val shutter = MediaActionSound()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        try { shutter.load(MediaActionSound.SHUTTER_CLICK) } catch (_: Exception) {}
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "gps_camera_pro/volume")
         channel?.setMethodCallHandler { call, result ->
             if (call.method == "setMode") {
@@ -60,6 +109,91 @@ class MainActivity : FlutterActivity() {
             } else {
                 result.notImplemented()
             }
+        }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "gps_camera_pro/device")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "ringerMode" -> {
+                        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        result.success(am.ringerMode)
+                    }
+                    "shutterSound" -> {
+                        // Only in general/normal ringer mode (not silent/vibrate).
+                        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        if (am.ringerMode == AudioManager.RINGER_MODE_NORMAL) {
+                            try { shutter.play(MediaActionSound.SHUTTER_CLICK) } catch (_: Exception) {}
+                        }
+                        result.success(null)
+                    }
+                    "openInGallery" -> {
+                        try {
+                            val path = call.argument<String>("path")
+                            val mime = call.argument<String>("mime") ?: "image/jpeg"
+                            if (path == null) {
+                                result.success(false)
+                            } else {
+                                val uri = FileProvider.getUriForFile(
+                                    this, packageName + ".fileprovider", File(path))
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, mime)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                startActivity(intent)
+                                result.success(true)
+                            }
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "pickImage" -> {
+                        // System image picker (company logo); no extra plugin.
+                        if (pickResult != null) {
+                            // A picker is already open; never strand the
+                            // first Dart future by overwriting its result.
+                            result.success(null)
+                        } else {
+                            pickResult = result
+                            try {
+                                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                    type = "image/*"
+                                    addCategory(Intent.CATEGORY_OPENABLE)
+                                }
+                                startActivityForResult(intent, 4711)
+                            } catch (_: Exception) {
+                                pickResult = null
+                                result.success(null)
+                            }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 4711) return
+        val result = pickResult
+        pickResult = null
+        val uri: Uri? = if (resultCode == Activity.RESULT_OK) data?.data else null
+        if (uri == null) {
+            result?.success(null)
+            return
+        }
+        try {
+            val out = File(filesDir, "company_logo.img")
+            val input = contentResolver.openInputStream(uri)
+            if (input == null) {
+                result?.success(null)
+                return
+            }
+            input.use { stream ->
+                out.outputStream().use { stream.copyTo(it) }
+            }
+            result?.success(if (out.length() > 0) out.absolutePath else null)
+        } catch (_: Exception) {
+            result?.success(null)
         }
     }
 
@@ -80,3 +214,148 @@ class MainActivity : FlutterActivity() {
 }
 KOTLIN
 fi
+
+# Home-screen widget: app logo + "GPS Camera", tap opens the app.
+# Tiny AppWidgetProvider + layout, generated here (idempotent).
+mkdir -p android/app/src/main/res/layout android/app/src/main/res/drawable
+cat > android/app/src/main/res/layout/widget_gps_camera.xml <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:gravity="center"
+    android:orientation="vertical"
+    android:padding="8dp">
+    <ImageView
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:src="@mipmap/ic_launcher" />
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="GPS Camera"
+        android:textColor="#FFFFFF"
+        android:textSize="13sp"
+        android:textStyle="bold" />
+</LinearLayout>
+XML
+cat > android/app/src/main/res/drawable/widget_bg.xml <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <corners android:radius="18dp" />
+    <solid android:color="#0B5FA5" />
+</shape>
+XML
+cat > android/app/src/main/res/xml/widget_gps_camera_info.xml <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="110dp"
+    android:minHeight="80dp"
+    android:targetCellWidth="2"
+    android:targetCellHeight="2"
+    android:updatePeriodMillis="0"
+    android:initialLayout="@layout/widget_gps_camera"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen" />
+XML
+if [ -n "$MAIN_KT" ]; then
+  WIDGET_KT="$(dirname "$MAIN_KT")/GpsCameraWidget.kt"
+  cat > "$WIDGET_KT" <<KOTLIN
+package $PKG
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.Context
+import android.content.Intent
+import android.widget.RemoteViews
+
+class GpsCameraWidget : AppWidgetProvider() {
+    override fun onUpdate(
+        context: Context,
+        manager: AppWidgetManager,
+        ids: IntArray
+    ) {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            context, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        for (id in ids) {
+            val views = RemoteViews(context.packageName, R.layout.widget_gps_camera)
+            views.setOnClickPendingIntent(R.id.widget_root, pending)
+            manager.updateAppWidget(id, views)
+        }
+    }
+}
+KOTLIN
+fi
+if [ -n "$MAIN_KT" ] && ! grep -q "GpsCameraWidget" $M; then
+  python3 - "$M" <<'PYEOF'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+receiver = (
+    '        <receiver\n'
+    '            android:name=".GpsCameraWidget"\n'
+    '            android:exported="false">\n'
+    '            <intent-filter>\n'
+    '                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />\n'
+    '            </intent-filter>\n'
+    '            <meta-data\n'
+    '                android:name="android.appwidget.provider"\n'
+    '                android:resource="@xml/widget_gps_camera_info" />\n'
+    '        </receiver>\n'
+)
+if 'GpsCameraWidget' not in s and '</application>' in s:
+    s = s.replace('</application>', receiver + '    </application>', 1)
+    open(path, 'w').write(s)
+PYEOF
+fi
+
+# Release size: R8 minify + resource shrinking (conservative keep rules).
+cat > android/app/proguard-rules.pro <<'PRO'
+# Flutter / plugins keep rules for R8 minify.
+-keep class io.flutter.** { *; }
+-keep class io.flutter.plugins.** { *; }
+-keep class androidx.** { *; }
+-dontwarn io.flutter.**
+PRO
+python3 - <<'PYEOF'
+import os, re
+# Ensure minify + shrink + proguard each individually (a partial
+# patch from an older run is completed, never duplicated), and
+# tolerate `release{` / `release  {` spacing.
+def patch(path, lines):
+    s = open(path).read()
+    m = re.search(r'release\s*\{', s)
+    if not m:
+        return
+    add = ''.join('            ' + ln + '\n'
+                  for key, ln in lines if key not in s)
+    if add:
+        s = s[:m.end()] + '\n' + add.rstrip('\n') + s[m.end():]
+        open(path, 'w').write(s)
+
+kts = 'android/app/build.gradle.kts'
+groovy = 'android/app/build.gradle'
+if os.path.exists(kts):
+    patch(kts, [
+        ('isMinifyEnabled', 'isMinifyEnabled = true'),
+        ('isShrinkResources', 'isShrinkResources = true'),
+        ('proguard-rules.pro',
+         'proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")'),
+    ])
+elif os.path.exists(groovy):
+    patch(groovy, [
+        ('minifyEnabled', 'minifyEnabled true'),
+        ('shrinkResources', 'shrinkResources true'),
+        ('proguard-rules.pro',
+         "proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'"),
+    ])
+PYEOF

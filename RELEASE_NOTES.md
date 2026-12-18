@@ -1,31 +1,45 @@
-## GPS Camera Pro v1.5.0
+## GPS Camera Pro v2.0.0
 
-Faster capture, video, and a cleaner, smarter GPS stamp.
+A stock-camera feel, satellite maps, and a smarter stamp.
 
 ### What's new
-- **Instant capture** — the shutter is free immediately; the GPS stamp is processed in the background using cached location, address and weather. The original photo is saved first, then the stamped photo.
-- **Zoom** — 1x / 2x buttons, pinch-to-zoom, and a live zoom level indicator.
-- **Video recording** — photo/video mode switch, front and rear camera, torch while recording, videos saved to the gallery.
-- **Camera settings** — volume button action (capture photo / control volume / zoom control) and screen tap action (focus / capture photo).
-- **Stamp orientation** — Auto, Portrait or Landscape stamp layout.
-- **Cleaner stamp design** — professional layout with a small icon for each information type (location, coordinates, accuracy/altitude, date/time, compass, sensors, weather, author, note).
-- **Map providers** — choose the mini-map style in Settings: OpenStreetMap (free, default), Carto Voyager (free API key by email) or Google Maps (your own Static Maps API key). No key entered = OpenStreetMap.
-- **Address modes** — auto-detect address from GPS, or enter a manual address that is saved and used on the stamp.
-- **Photo metadata** — GPS coordinates, altitude, accuracy, address, date, time and time zone, weather, compass, sensor data, author and note are embedded in the photo's EXIF metadata.
-- **About & developer** — Share App, Privacy Policy, app version, and developer credit for Md Tayhid Hasan (@tayhidofficial) with GitHub and LinkedIn links.
+- **Welcome screen + new logo** — the app now opens with a branded startup screen (new camera/map-pin logo, real satellite imagery background of the Padma river, Rajshahi, with a slow flyover zoom/pan, slim neon progress bar, iPhone-style liquid-glass status card, white fonts, developer typography logo on transparent background, dynamic © year, ~2 s startup) that checks GitHub for a newer release — if an update is available you get a popup with details and Update/Cancel, and the current version opens automatically if you ignore it. Social links (GitHub/LinkedIn/ORCID/website) live in Settings → About/Developer.
+- **Ultrawide + full zoom** — if your phone has an ultrawide rear camera, a 0.6x lens chip appears next to 1x / 2x (and 5x / 10x when your phone supports them). The old 8x zoom cap is gone: you get your device's full zoom range.
+- **Zoom dial** — drag on the zoom control (right/up to zoom in, left/down to zoom out) for smooth exponential zoom with a live readout and a focal-stop dial, just like the stock camera. Pinch-to-zoom still works.
+- **Stock-camera style UI** — top icon bar (flash, timer, grid, quick settings, settings), VIDEO | PHOTO mode carousel, gallery thumbnail / shutter / flip-camera bottom row.
+- **Quick settings panel** — aspect ratio, interval shooting, street/satellite map and stamp orientation, one tap from the camera screen.
+- **Aspect ratio** — 1:1, 4:3, 16:9 or Full; the stamped photo is center-cropped to the chosen ratio.
+- **Interval shooting** — auto-capture every 3, 5, 10, 30 or 60 seconds with a live shot counter and next-shot countdown. Stops when you switch mode, record video, or leave the app.
+- **Satellite map** — street or satellite mini-map on the stamp (Google hybrid with your own key, Esri World Imagery otherwise, no key needed).
+- **Correct altitude** — altitude now shows metres above sea level (Open-Meteo elevation) instead of raw GPS ellipsoid height, on the stamp and in EXIF.
+- **New stamp card** — map thumbnail on the left, details in the middle, weather / direction / altitude chips on the right, country flag next to the address, and a small "GPS Camera Pro" watermark. All stamp text is in English.
+- **Instant preview, no saved toast** — the gallery thumbnail updates the moment you shoot (original first, stamped version swaps in), with a shutter flash; the "Saved" message at the bottom is gone.
+- **Stock shutter button** — white ring with a morphing inner disc (white photo / red video / stop square), press animation, shutter sound in general ringer mode and haptic feedback (both toggleable in Settings).
+- **Open in your gallery app** — tap the camera thumbnail or any gallery item to open the photo/video in your phone's default gallery (long-press the thumbnail for the in-app gallery).
+- **Stamp Editor** — customize everything with a live preview: ten templates (Classic, Compact, Pro, Minimal, Advance, DateTime, Scan Location with big QR, Classic Plus, Reporting with Check In badge, and Navigation Compass with a drawn compass dial, AQI and full sensor grid), stamp position, panel and accent colors, opacity, font size, corner radius, mini-map size, every info field (address, flag, coordinates, Plus Code, date/time, accuracy, altitude, weather, compass, sensors, map, QR, logo, author, note, watermark) on/off, drag-to-reorder fields, custom texts and date/coordinate formats.
+- **QR location code (optional)** — a QR code on the stamp that opens the photo's location in Google Maps when scanned.
+- **Company logo upload** — your own logo on the stamp instead of the app logo, stored only on your device.
+- **GPS accuracy color signal** — green/amber/red accuracy indicator on the camera screen and stamp.
+- **Exposure + PRO mode** — exposure slider with reset, plus a PRO mode panel (focus/exposure lock, zoom readout).
+- **PDF photo report** — export a PDF report from the gallery (cover page + photo pages with captions).
+- **Offline maps** — Settings → Offline maps downloads street + satellite map tiles for a 2/5/10 km area around your GPS position (zoom 13–16, capped at about 600 tiles, estimated size shown before download, progress bar with cancel). Every mini-map/gallery tile is also saved automatically, so stamps keep their map with no internet in areas you have visited or downloaded. Saved size is shown in Settings with a Clear button. Area download uses the free OpenStreetMap/Esri maps; Carto/Google tiles are auto-cached as you use them.
+- **Gallery map + search** — photo pins on an OpenStreetMap map view, and gallery search by place, date or file name.
+- **Home-screen widget** — an Android widget that opens the camera in one tap.
+- **Smaller, faster app** — compressed assets, ARM-only APK (arm/arm64), and code/resource shrinking.
+- Everything from v1.5.0 stays: instant capture, video, volume/tap actions, manual address, EXIF metadata, map providers (OpenStreetMap / Carto Voyager / Google Maps) with Save + automatic connection test (Connected / Not connected status), Test connection and Remove for API keys, About & developer.
 
 ### Install
 1. Download `GPSCameraPro.apk` from the **Assets** section below.
 2. Open the file and allow **Install unknown apps** if Android asks.
 3. Allow **Camera** and **Location** when the app starts (microphone only for video).
 
-Requires Android 7.0 or newer. Internet is needed for address, weather and map.
+Requires Android 7.0 or newer on an ARM/ARM64 device (the APK does not include x86/x86_64, so most emulators cannot install it). Internet is needed for address, weather/AQI, elevation and the update check; map tiles work offline in downloaded/visited areas, and the camera itself works offline.
 
 ### Notes
-- Photos, videos, settings and KML records are stored on your device only. No ads.
-- The v1.0.0 release remains available unchanged.
+- Photos, videos, settings, company logo and KML records are stored on your device only. No ads, no account, no analytics or tracking. See PRIVACY.md for the address/weather/AQI/map/update lookups that send your coordinates.
+- The v1.5.0 and v1.0.0 releases remain available unchanged.
 - Found a bug? Please open an issue on this repository.
 
 ### License
 Free for noncommercial use under the PolyForm Noncommercial License 1.0.0.
-Copyright 2026 Md Tayhid Hasan (https://tayhidofficial.github.io)
+© 2026 Md Tayhid Hasan (https://tayhidofficial.github.io) — the year shown in the app and on the landing page updates automatically.
