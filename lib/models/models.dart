@@ -116,7 +116,7 @@ class StampData {
       if (s.showPlusCode) 'pluscode': [(Icons.tag, 'Plus Code $plus')],
       if (s.showDateTime)
         'datetime': [
-          (Icons.calendar_month, '${fmtDate(s)}  •  $time  $tz (UTC$offset)')
+          (Icons.calendar_month, '${fmtDate(s)}  •  $time (UTC$offset)')
         ],
       if (s.showAccuracy)
         'accuracy': [(Icons.gps_fixed, 'Accuracy ±${acc.round()} m')],
@@ -124,7 +124,7 @@ class StampData {
         'altitude': [
           (
             Icons.terrain,
-            'Altitude ${alt.round()} m${altIsSeaLevel ? ' above sea level' : ''}'
+            'Altitude ${alt.round()} m${altIsSeaLevel ? ' (MSL)' : ''}'
           )
         ],
       if (s.showCompass)
@@ -145,7 +145,7 @@ class StampData {
         'weather': [
           (
             Icons.thermostat,
-            '${temp!.toStringAsFixed(1)}°C  •  Humidity ${hum?.round() ?? '-'}%  •  Pressure ${pres?.round() ?? '-'} hPa'
+            '${temp!.toStringAsFixed(1)}°C  •  Hum ${hum?.round() ?? '-'}%  •  ${pres?.round() ?? '-'} hPa'
           ),
           (
             Icons.air,
