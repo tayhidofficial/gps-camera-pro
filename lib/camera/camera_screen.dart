@@ -411,7 +411,7 @@ class _CameraScreenState extends State<CameraScreen>
     if (_posSub != null) return;
     if (mounted) setState(() => _loc = _Loc.ok);
     _posSub = Geolocator.getPositionStream(
-            locationSettings: LocationService.settingsFor(snap.cfg))
+            locationSettings: LocationService.settingsFor(settings))
         .listen(_onPos, onError: (_) {});
   }
 
@@ -502,7 +502,7 @@ class _CameraScreenState extends State<CameraScreen>
       });
     }
     // AQI only for the Navigation Compass template; cached, background.
-    if (snap.cfg.stampTemplate == 9) {
+    if (settings.stampTemplate == 9) {
       _aqi ??= LocationService.cachedAqi(p.latitude, p.longitude);
       final aqiStale = _aqiAt == null ||
           now.difference(_aqiAt!).inMinutes >= 30 ||
