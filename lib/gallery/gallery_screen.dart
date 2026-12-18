@@ -32,18 +32,23 @@ class _GalleryScreenState extends State<GalleryScreen> {
     }
   }
 
-  List<PhotoRecord> get _chosen =>
-      _sel.isEmpty ? _items : _items.where((e) => _sel.contains(e.path)).toList();
+  List<PhotoRecord> get _chosen => _sel.isEmpty
+      ? _items
+      : _items.where((e) => _sel.contains(e.path)).toList();
 
   Future<void> _delete() async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
-        title: Text('Delete ${_sel.length} photo(s)?'),
+        title: Text('Delete ${_sel.length} item(s)?'),
         content: const Text('This cannot be undone.'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Delete')),
+          TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('Delete')),
         ],
       ),
     );
@@ -54,24 +59,36 @@ class _GalleryScreenState extends State<GalleryScreen> {
     }
   }
 
-  void _toggle(String path) => setState(() => _sel.contains(path) ? _sel.remove(path) : _sel.add(path));
+  void _toggle(String path) =>
+      setState(() => _sel.contains(path) ? _sel.remove(path) : _sel.add(path));
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        leading: _sel.isEmpty ? null : IconButton(icon: const Icon(Icons.close), onPressed: () => setState(_sel.clear)),
-        title: Text(_sel.isEmpty ? 'Gallery (${_items.length})' : '${_sel.length} selected'),
+        leading: _sel.isEmpty
+            ? null
+            : IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => setState(_sel.clear)),
+        title: Text(_sel.isEmpty
+            ? 'Gallery (${_items.length})'
+            : '${_sel.length} selected'),
         actions: [
           IconButton(
-              tooltip: _sel.isEmpty ? 'Export all as KML' : 'Export selected as KML',
+              tooltip:
+                  _sel.isEmpty ? 'Export all as KML' : 'Export selected as KML',
               icon: const Icon(Icons.map_outlined),
-              onPressed: _items.isEmpty ? null : () => KmlService.exportAndShare(_chosen)),
+              onPressed: _items.isEmpty
+                  ? null
+                  : () => KmlService.exportAndShare(_chosen)),
           if (_sel.isNotEmpty) ...[
             IconButton(
                 icon: const Icon(Icons.share),
-                onPressed: () => Share.shareXFiles(_chosen.map((e) => XFile(e.path)).toList())),
-            IconButton(icon: const Icon(Icons.delete_outline), onPressed: _delete),
+                onPressed: () => Share.shareXFiles(
+                    _chosen.map((e) => XFile(e.path)).toList())),
+            IconButton(
+                icon: const Icon(Icons.delete_outline), onPressed: _delete),
           ],
         ],
       ),
@@ -80,15 +97,18 @@ class _GalleryScreenState extends State<GalleryScreen> {
           : _items.isEmpty
               ? Center(
                   child: Column(mainAxisSize: MainAxisSize.min, children: [
-                    Icon(Icons.photo_camera_outlined, size: 64, color: Theme.of(context).colorScheme.outline),
+                    Icon(Icons.photo_camera_outlined,
+                        size: 64, color: Theme.of(context).colorScheme.outline),
                     const SizedBox(height: 8),
-                    const Text('No photos yet'),
+                    const Text('No photos or videos yet'),
                   ]),
                 )
               : GridView.builder(
                   padding: const EdgeInsets.all(6),
                   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3, mainAxisSpacing: 6, crossAxisSpacing: 6),
+                      crossAxisCount: 3,
+                      mainAxisSpacing: 6,
+                      crossAxisSpacing: 6),
                   itemCount: _items.length,
                   itemBuilder: (_, i) {
                     final r = _items[i];
@@ -102,13 +122,25 @@ class _GalleryScreenState extends State<GalleryScreen> {
                           showDialog(
                             context: context,
                             builder: (_) => Dialog(
-                              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                                Flexible(child: InteractiveViewer(child: Image.file(File(r.path)))),
-                                Padding(
-                                  padding: const EdgeInsets.all(12),
-                                  child: Text('${r.address}\n${r.date}', textAlign: TextAlign.center),
-                                ),
-                              ]),
+                              child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Flexible(
+                                        child: r.isVideo
+                                            ? const Padding(
+                                                padding: EdgeInsets.all(32),
+                                                child: Icon(
+                                                    Icons.play_circle_fill,
+                                                    size: 72))
+                                            : InteractiveViewer(
+                                                child:
+                                                    Image.file(File(r.path)))),
+                                    Padding(
+                                      padding: const EdgeInsets.all(12),
+                                      child: Text('${r.address}\n${r.date}',
+                                          textAlign: TextAlign.center),
+                                    ),
+                                  ]),
                             ),
                           );
                         }
@@ -116,11 +148,24 @@ class _GalleryScreenState extends State<GalleryScreen> {
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(10),
                         child: Stack(fit: StackFit.expand, children: [
-                          Image.file(File(r.path), fit: BoxFit.cover, cacheWidth: 300),
+                          if (r.isVideo)
+                            Container(
+                              color: Colors.black87,
+                              child: const Center(
+                                  child: Icon(Icons.play_circle_fill,
+                                      color: Colors.white, size: 44)),
+                            )
+                          else
+                            Image.file(File(r.path),
+                                fit: BoxFit.cover, cacheWidth: 300),
                           if (on)
                             Container(
-                                color: Theme.of(context).colorScheme.primary.withAlpha(140),
-                                child: const Icon(Icons.check_circle, color: Colors.white)),
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .primary
+                                    .withAlpha(140),
+                                child: const Icon(Icons.check_circle,
+                                    color: Colors.white)),
                         ]),
                       ),
                     );
