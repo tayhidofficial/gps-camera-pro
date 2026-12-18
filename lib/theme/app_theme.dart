@@ -18,8 +18,10 @@ class AppTheme {
           elevation: 0,
           scrolledUnderElevation: 0),
       inputDecorationTheme: InputDecorationTheme(
-          filled: true, border: OutlineInputBorder(borderRadius: BorderRadius.circular(12))),
-      snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+          filled: true,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12))),
+      snackBarTheme:
+          const SnackBarThemeData(behavior: SnackBarBehavior.floating),
     );
   }
 }
