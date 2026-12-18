@@ -1,11 +1,11 @@
 # GPS Camera Pro
-GPS stamp camera for Android — current version **v2.0.0**. Free, open source, No Ads, no account, no tracking. Instant photo capture with background GPS stamping, video recording, ultrawide/zoom dial, address, lat/lon, Plus Code, compass, sensors, weather/AQI, street/satellite mini map, 10 stamp templates with a live Stamp Editor, QR location code, company logo, EXIF metadata, KML + PDF reports, gallery map/search and a home-screen widget.
+GPS stamp camera for Android — current version **v2.0.1**. Free, open source, No Ads, no account, no tracking. Instant photo capture with background GPS stamping, video recording, ultrawide/zoom dial, address, lat/lon, Plus Code, compass, sensors, weather/AQI, street/satellite mini map, 10 stamp templates with a live Stamp Editor, QR location code, company logo, EXIF metadata, KML + PDF reports, gallery map/search and a home-screen widget.
 
-- Download: [GPSCameraPro.apk (v2.0.0)](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.0/GPSCameraPro.apk) · [All releases](https://github.com/tayhidofficial/gps-camera-pro/releases)
+- Download: [GPSCameraPro.apk (v2.0.1)](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.1/GPSCameraPro.apk) · [All releases](https://github.com/tayhidofficial/gps-camera-pro/releases)
 - Landing page: https://tayhidofficial.github.io/gps-camera-pro/
 - Privacy: [PRIVACY.md](PRIVACY.md)
 
-Developer: Md Tayhid Hasan (@tayhidofficial) — [GitHub](https://github.com/tayhidofficial) · [LinkedIn](https://www.linkedin.com/in/tayhidofficial) · [ORCID](https://orcid.org/0009-0000-3300-8736) · [Website](https://tayhidofficial.github.io)
+Developer: Md Tayhid Hasan (@tayhidofficial) — [GitHub](https://github.com/tayhidofficial) · [LinkedIn](https://www.linkedin.com/in/tayhidofficial) · [ORCID](https://orcid.org/0009-0000-3300-8736) · [Portfolio](https://tayhidofficial.github.io)
 
 ## APK build (phone theke GitHub diye)
 1. GitHub e repo banan, ei sob file upload korun.
@@ -16,6 +16,16 @@ Developer: Md Tayhid Hasan (@tayhidofficial) — [GitHub](https://github.com/tay
 ```
 bash setup.sh && flutter pub get && dart run flutter_launcher_icons && flutter run
 ```
+
+## v2.0.1
+- Gallery tap opens direct full-screen view (swipe/pinch, no popup); Open in gallery fixed
+- GPS fix + address/weather prefetch during welcome screen; camera opens GPS-ready
+- Full-screen camera preview with overlay controls; panels no longer shrink preview
+- Stock-style PRO panel (real EV/focus-lock/zoom; ISO/WB/shutter stay device-auto, not faked), zoom dial above chips, quick panel grid
+- Settings split into pages (Camera / Theme-Customize / Map & API / GPS / About-Developer), dark glass design, developer logo grid
+- Screenshot black-screen reload fixed; launcher icon full-bleed (no box)
+- Stamp ~1/3 smaller with no truncated text; stamping much faster (prefetch + optimized render)
+- Error alerts at top; photo processing timeout root-fixed with cached fallbacks
 
 ## v1.1
 - App logo + launcher icon (`tool/make_logo.py` regenerates), logo on stamp

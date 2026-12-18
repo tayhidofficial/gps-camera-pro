@@ -1,3 +1,21 @@
+## GPS Camera Pro v2.0.1
+
+Fixes from real phone testing — smoother, faster, stock-camera feel.
+
+### Fixed / improved
+- **Gallery direct view** — tapping a photo opens a full-screen gallery-style view (swipe between photos, pinch zoom, share/delete/open-in-gallery). No popup. Open in gallery fixed.
+- **GPS ready on open** — the welcome screen now gets a GPS fix (and prefetches address/weather) before the camera opens, extending professionally up to a few seconds when needed; never blocks forever offline/denied.
+- **Full-screen camera** — preview fills the whole screen width with controls overlaid; opening panels no longer shrinks the preview or garbles the location overlay.
+- **PRO panel** — stock-style PRO controls for exposure (EV), focus/exposure lock and zoom. ISO/white-balance/shutter remain device-auto: the camera plugin does not expose them, so they are not faked.
+- **Zoom dial** — the dial arc and readout now appear above the 1x/2x chips, like the stock camera.
+- **Settings redesigned** — separate pages (Camera, Theme/Customize with all template settings, Map & API, GPS, About/Developer) in a dark glass design. Developer logos are a tappable grid with no link text; GitHub logo fixed.
+- **Screenshot black screen fixed** — taking a screenshot no longer reloads/blacks the camera.
+- **Smaller stamp** — stamp panel is about a third smaller, competitor-style, with no truncated address or stat values, on all 10 templates.
+- **Quick panel** — options professionally arranged in a clean stock-style grid.
+- **Launcher icon** — full-bleed logo, no box around it.
+- **Errors at the top + no more processing timeout** — alerts show at the top of the screen; photo processing no longer fails on slow GPS/network (falls back to cached position/map).
+- **Instant stamping** — map tile and data are prefetched before capture and rendering is optimized, so the stamped photo is ready much faster.
+
 ## GPS Camera Pro v2.0.0
 
 A stock-camera feel, satellite maps, and a smarter stamp.

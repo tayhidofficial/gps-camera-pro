@@ -48,9 +48,8 @@ cat > android/app/src/main/res/xml/file_paths.xml <<'XML'
     <external-path name="external" path="." />
 </paths>
 XML
-if ! grep -qi "fileprovider" $M; then
-  python3 - "$M" <<'PYEOF'
-import sys
+python3 - "$M" <<'PYEOF'
+import re, sys
 path = sys.argv[1]
 s = open(path).read()
 provider = (
@@ -64,11 +63,29 @@ provider = (
     '                android:resource="@xml/file_paths" />\n'
     '        </provider>\n'
 )
-if 'fileprovider' not in s.lower() and '</application>' in s:
-    s = s.replace('</application>', provider + '    </application>', 1)
-    open(path, 'w').write(s)
+if 'fileprovider' not in s.lower():
+    if '</application>' in s:
+        s = s.replace('</application>', provider + '    </application>', 1)
+        open(path, 'w').write(s)
+else:
+    # Repair an existing provider instead of skipping it: a stale or
+    # wrong authority (e.g. hardcoded package from an older build)
+    # makes FileProvider.getUriForFile throw, so "Open in gallery"
+    # silently did nothing. Authority must be
+    # ${applicationId}.fileprovider, matching packageName +
+    # ".fileprovider" in MainActivity (packageName == applicationId).
+    fixed = re.sub(r'android:authorities="[^"]*\.fileprovider"',
+                   'android:authorities="${applicationId}.fileprovider"', s)
+    if 'android.support.FILE_PROVIDER_PATHS' not in fixed:
+        fixed = fixed.replace(
+            '</provider>',
+            '            <meta-data\n'
+            '                android:name="android.support.FILE_PROVIDER_PATHS"\n'
+            '                android:resource="@xml/file_paths" />\n'
+            '        </provider>', 1)
+    if fixed != s:
+        open(path, 'w').write(fixed)
 PYEOF
-fi
 
 # Volume-button actions + device helpers (shutter sound / ringer mode /
 # open in default gallery), implemented in MainActivity.
@@ -80,8 +97,10 @@ if [ -n "$MAIN_KT" ]; then
 package $PKG
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.media.AudioManager
 import android.media.MediaActionSound
@@ -126,25 +145,66 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "openInGallery" -> {
+                        // Robust "open in default gallery": correct
+                        // FileProvider authority, read grant via flag
+                        // AND ClipData (some OEM galleries, e.g.
+                        // ColorOS, ignore the flag alone), explicit
+                        // grants to resolved viewers, chooser fallback,
+                        // false on any failure so Dart can tell the user.
+                        var opened = false
                         try {
                             val path = call.argument<String>("path")
-                            val mime = call.argument<String>("mime") ?: "image/jpeg"
-                            if (path == null) {
-                                result.success(false)
-                            } else {
+                            val mime = call.argument<String>("mime")
+                                ?.takeIf { it.isNotBlank() } ?: "image/jpeg"
+                            val file = if (path.isNullOrBlank()) null
+                                else File(path).canonicalFile
+                            if (file != null && file.exists()) {
                                 val uri = FileProvider.getUriForFile(
-                                    this, packageName + ".fileprovider", File(path))
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    this, packageName + ".fileprovider", file)
+                                val view = Intent(Intent.ACTION_VIEW).apply {
                                     setDataAndType(uri, mime)
+                                    addCategory(Intent.CATEGORY_DEFAULT)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    clipData = ClipData.newUri(
+                                        contentResolver, file.name, uri)
                                 }
-                                startActivity(intent)
-                                result.success(true)
+                                // Grant read access to every app that can
+                                // view this mime type (belt and braces
+                                // for OEM galleries).
+                                try {
+                                    val targets = packageManager
+                                        .queryIntentActivities(
+                                            view, PackageManager.MATCH_DEFAULT_ONLY)
+                                    for (t in targets) {
+                                        try {
+                                            grantUriPermission(
+                                                t.activityInfo.packageName, uri,
+                                                Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        } catch (_: Exception) {}
+                                    }
+                                } catch (_: Exception) {}
+                                try {
+                                    startActivity(view)
+                                    opened = true
+                                } catch (_: Exception) {
+                                    // No default / default failed: chooser,
+                                    // carrying the grant + ClipData too.
+                                    val chooser = Intent.createChooser(
+                                        view, "Open with").apply {
+                                        addFlags(
+                                            Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        clipData = view.clipData
+                                    }
+                                    startActivity(chooser)
+                                    opened = true
+                                }
                             }
                         } catch (_: Exception) {
-                            result.success(false)
+                            opened = false
                         }
+                        result.success(opened)
                     }
                     "pickImage" -> {
                         // System image picker (company logo); no extra plugin.
@@ -271,6 +331,7 @@ import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.widget.RemoteViews
 
 class GpsCameraWidget : AppWidgetProvider() {
