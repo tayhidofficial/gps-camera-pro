@@ -10,12 +10,18 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../app_info.dart';
 import '../camera/camera_screen.dart';
+import '../services/location_service.dart';
+import '../services/settings.dart';
 
 enum _UpdateState { checking, latest, available, unknown }
 
+enum _GpsState { getting, ready, denied, serviceOff, unavailable }
+
 /// Startup / welcome screen: branding, update check against the latest
-/// GitHub release, and a non-blocking GPS/permission warm-up, then it
-/// hands over to the camera after a professional ~2 s.
+/// GitHub release, and the first GPS fix (permission requested here if
+/// needed), then it hands over to the camera after a professional
+/// ~2 s — extended by up to ~6 s only while a first fix is still
+/// coming in, and never blocked forever by GPS or the network.
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
 
@@ -33,6 +39,9 @@ class _SplashScreenState extends State<SplashScreen>
   late final AnimationController _prog; // startup progress bar
 
   _UpdateState _state = _UpdateState.checking;
+  _GpsState _gpsState = _GpsState.getting;
+  String _gpsText = 'Getting GPS fix…';
+  bool _gpsDone = false;
   String? _newVersion;
   String? _updateUrl;
   String _releaseNotes = '';
@@ -71,17 +80,42 @@ class _SplashScreenState extends State<SplashScreen>
     super.dispose();
   }
 
+  // Normal welcome is ~2.0 s (1750 ms + 250 ms progress finish).
+  // A first GPS fix may extend it by up to ~6 s, never more.
+  static const _welcomeMs = 1750;
+  static const _gpsDeadlineMs = _welcomeMs + 6000;
+
   Future<void> _startup() async {
-    // Settings are already loaded in main(). Warm up GPS/permission
-    // status without blocking and without forcing any dialog here;
-    // the camera screen owns the rationale/request flow.
-    unawaited(_warmUpLocation());
+    // Settings are already loaded in main(). Start obtaining the
+    // first GPS fix (and permission, if needed) right away, in
+    // parallel with the update check, so the camera opens with a
+    // position already in hand instead of "Getting GPS fix…".
+    final gps = _obtainGps();
     await _checkForUpdate();
     if (!mounted) return;
     // Professional timing: 2.0 s total, online or offline.
     final elapsed = _clock.elapsedMilliseconds;
-    final wait = elapsed < 1750 ? 1750 - elapsed : 0;
+    final wait = elapsed < _welcomeMs ? _welcomeMs - elapsed : 0;
     if (wait > 0) await Future<void>.delayed(Duration(milliseconds: wait));
+    if (!mounted) return;
+    if (!_gpsDone) {
+      // Still fixing: hold the welcome a little longer (progress
+      // creeps to a 95% cap, never finishing early) up to the ~6 s
+      // extension limit, then proceed regardless — GPS keeps
+      // warming up in the background and caches its fix for the
+      // camera whenever it lands.
+      final remaining = _gpsDeadlineMs - _clock.elapsedMilliseconds;
+      if (remaining > 0) {
+        unawaited(_prog.animateTo(0.95,
+            duration: Duration(milliseconds: remaining),
+            curve: Curves.easeOut));
+        try {
+          await gps.timeout(Duration(milliseconds: remaining));
+        } on TimeoutException {
+          _setGps(_GpsState.unavailable, 'GPS still fixing…');
+        }
+      }
+    }
     if (!mounted) return;
     try {
       await _prog.animateTo(1,
@@ -97,13 +131,83 @@ class _SplashScreenState extends State<SplashScreen>
     _goToCamera();
   }
 
-  Future<void> _warmUpLocation() async {
-    try {
-      await Geolocator.isLocationServiceEnabled();
-      await Geolocator.checkPermission();
-    } catch (_) {
-      // Warm-up only; ignore.
+  void _setGps(_GpsState state, String text) {
+    _gpsDone = state != _GpsState.getting;
+    if (mounted) {
+      setState(() {
+        _gpsState = state;
+        _gpsText = text;
+      });
     }
+  }
+
+  /// Actively obtain the first position during the welcome: check
+  /// the location service and permission, request permission with
+  /// the system dialog if it is merely denied (not denied forever),
+  /// then wait for a fix. Every outcome is terminal for the splash
+  /// wait — denied, service off and offline all proceed to the
+  /// camera, which keeps its own rationale/settings flow.
+  Future<void> _obtainGps() async {
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        _setGps(_GpsState.serviceOff, 'Location is turned off');
+        return;
+      }
+      var perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied) {
+        // Professional first-run flow: ask here, over the welcome,
+        // instead of surprising the user on the camera screen.
+        perm = await Geolocator.requestPermission();
+      }
+      if (perm == LocationPermission.denied ||
+          perm == LocationPermission.deniedForever) {
+        _setGps(_GpsState.denied, 'Location permission denied');
+        return;
+      }
+      if (perm == LocationPermission.unableToDetermine) {
+        _setGps(_GpsState.unavailable, 'Location unavailable');
+        return;
+      }
+      // A very recent last-known fix is good enough to open with;
+      // the camera's stream refines it immediately.
+      final last = await Geolocator.getLastKnownPosition();
+      if (last != null &&
+          DateTime.now().difference(last.timestamp).inSeconds <= 30) {
+        _gpsReady(last);
+        return;
+      }
+      final acc = [
+        LocationAccuracy.best,
+        LocationAccuracy.high,
+        LocationAccuracy.medium
+      ][settings.gpsAccuracy.clamp(0, 2)];
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: LocationSettings(
+            accuracy: acc, timeLimit: const Duration(seconds: 6)),
+      );
+      _gpsReady(pos);
+    } on TimeoutException {
+      // No fresh fix in time: seed the camera with the last known
+      // position if there is a reasonably recent one, then proceed.
+      try {
+        final last = await Geolocator.getLastKnownPosition();
+        if (last != null &&
+            DateTime.now().difference(last.timestamp).inMinutes <= 5) {
+          _gpsReady(last);
+          return;
+        }
+      } catch (_) {}
+      _setGps(_GpsState.unavailable, 'GPS still fixing…');
+    } catch (_) {
+      _setGps(_GpsState.unavailable, 'Location unavailable');
+    }
+  }
+
+  void _gpsReady(Position pos) {
+    // Cache the fix and prefetch address/weather/elevation in the
+    // background so the camera can seed from them instantly.
+    LocationService.prefetch(pos);
+    _setGps(_GpsState.ready, 'GPS ready • ±${pos.accuracy.round()}m');
   }
 
   Future<void> _checkForUpdate() async {
@@ -255,8 +359,23 @@ class _SplashScreenState extends State<SplashScreen>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      // Deep river-teal, never black: even before the imagery
+      // decodes (or if the asset ever fails) the welcome sits on a
+      // visible branded background, not a black screen.
+      backgroundColor: const Color(0xFF0A2E3F),
       body: Stack(
         children: [
+          const Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xFF0B5FA5), Color(0xFF0A2E3F)],
+                ),
+              ),
+            ),
+          ),
           // Real satellite imagery (Padma river, Rajshahi) with a
           // very slow flyover: gentle zoom + slight pan, ping-pong.
           // Oversized (scale >= 1.12) so panning never shows an edge.
@@ -276,6 +395,10 @@ class _SplashScreenState extends State<SplashScreen>
               child: Image.asset(
                 'assets/images/splash_bg.jpg',
                 fit: BoxFit.cover,
+                gaplessPlayback: true,
+                // If the imagery ever fails to load, keep the teal
+                // gradient underneath visible instead of black.
+                errorBuilder: (_, __, ___) => const SizedBox.expand(),
               ),
             ),
           ),
@@ -806,7 +929,60 @@ class _SplashScreenState extends State<SplashScreen>
               ),
             ),
           ),
+          const SizedBox(height: 8),
+          _gpsPill(),
         ],
+      ),
+    );
+  }
+
+  /// Live GPS line inside the status card: "Getting GPS fix…" while
+  /// the first position comes in during the welcome, then
+  /// "GPS ready • ±Xm" — or a calm denied/off note; the camera
+  /// always opens either way.
+  Widget _gpsPill() {
+    final (icon, color) = switch (_gpsState) {
+      _GpsState.getting => (Icons.gps_not_fixed, const Color(0xFF67E8F9)),
+      _GpsState.ready => (Icons.gps_fixed, const Color(0xFF4ADE80)),
+      _GpsState.denied => (Icons.location_disabled, const Color(0xFFFBBF24)),
+      _GpsState.serviceOff => (Icons.location_off, const Color(0xFFFBBF24)),
+      _GpsState.unavailable => (Icons.gps_off, Colors.white70),
+    };
+    return _liquidGlass(
+      radius: 999,
+      tint: color,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_gpsState == _GpsState.getting)
+              const SizedBox(
+                width: 15,
+                height: 15,
+                child: CircularProgressIndicator(
+                    strokeWidth: 2.2, color: Color(0xFF67E8F9)),
+              )
+            else
+              Icon(icon, color: color, size: 16, shadows: const [
+                Shadow(color: Color(0xCC000000), blurRadius: 8),
+              ]),
+            const SizedBox(width: 7),
+            Text(
+              _gpsText,
+              maxLines: 1,
+              softWrap: false,
+              style: TextStyle(
+                color: color,
+                fontWeight: FontWeight.w700,
+                shadows: const [
+                  Shadow(color: Color(0xCC000000), blurRadius: 8),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
