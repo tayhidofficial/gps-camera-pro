@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
 const _alpha = '23456789CFGHJMPQRVWX';
 
 /// Open Location Code (Plus Code), 10 digits
@@ -67,3 +71,70 @@ String aqiLabel(double aqi) => aqi <= 50
 String fmtCoord(double lat, double lon, int format) => format == 1
     ? '${_dms(lat, 'N', 'S')} ${_dms(lon, 'E', 'W')}'
     : 'Lat ${lat.toStringAsFixed(6)}, Lon ${lon.toStringAsFixed(6)}';
+
+OverlayEntry? _topMessageEntry;
+Timer? _topMessageTimer;
+
+/// Non-blocking banner pinned to the top of the screen (instead of a
+/// bottom SnackBar, which is easy to miss / hidden behind controls).
+/// Auto-dismisses after a few seconds; tap to dismiss sooner. A new
+/// message replaces any banner still showing.
+void showTopMessage(BuildContext context, String message,
+    {bool error = false}) {
+  final overlay = Overlay.maybeOf(context, rootOverlay: true);
+  if (overlay == null) return;
+  _topMessageTimer?.cancel();
+  try {
+    _topMessageEntry?.remove();
+  } catch (_) {}
+  _topMessageEntry = null;
+  final topPad = MediaQuery.maybeOf(context)?.padding.top ?? 0;
+  late final OverlayEntry entry;
+  void dismiss() {
+    _topMessageTimer?.cancel();
+    if (_topMessageEntry != entry) return;
+    _topMessageEntry = null;
+    try {
+      entry.remove();
+    } catch (_) {}
+  }
+
+  entry = OverlayEntry(
+    builder: (_) => Positioned(
+      top: topPad + 12,
+      left: 16,
+      right: 16,
+      child: Material(
+        color: Colors.transparent,
+        child: GestureDetector(
+          onTap: dismiss,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              color: error ? Colors.red.shade700 : const Color(0xFF1F2937),
+              borderRadius: BorderRadius.circular(12),
+              boxShadow: const [
+                BoxShadow(
+                    color: Colors.black38, blurRadius: 10, offset: Offset(0, 4))
+              ],
+            ),
+            child: Row(children: [
+              Icon(error ? Icons.error_outline : Icons.check_circle_outline,
+                  color: Colors.white, size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(message,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 14)),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    ),
+  );
+  _topMessageEntry = entry;
+  overlay.insert(entry);
+  _topMessageTimer = Timer(const Duration(milliseconds: 3500), dismiss);
+}
