@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+import 'dart:ui' show ImageFilter;
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -72,6 +73,10 @@ class _CameraScreenState extends State<CameraScreen>
   Size? _tapSize;
   Future<void> _queue = Future.value();
   Timer? _recTimer;
+  OverlayEntry? _banner;
+  Timer? _bannerTimer;
+  DateTime? _prefetchAt;
+  Position? _prefetchPos;
   StreamSubscription? _posSub, _svcSub, _compSub, _magSub;
 
   @override
@@ -82,6 +87,26 @@ class _CameraScreenState extends State<CameraScreen>
       if (call.method == 'volumeKey') _onVolumeKey(call.arguments == 'up');
     });
     _syncVolumeMode();
+    // Seed from the last known position so the camera opens GPS-ready
+    // (instant shutter + live chip) while a fresh fix streams in.
+    try {
+      final cached = LocationService.cachedPosition;
+      if (cached != null) {
+        _pos = cached;
+        final info = LocationService.cachedAddressInfoFor(
+            cached.latitude, cached.longitude);
+        if (info != null) {
+          _addr = info.$1;
+          _country = info.$2;
+          _countryCode = info.$3;
+        }
+        _wx =
+            LocationService.cachedWeatherFor(cached.latitude, cached.longitude);
+        if (DateTime.now().difference(cached.timestamp).inMinutes < 5) {
+          _loc = _Loc.ok;
+        }
+      }
+    } catch (_) {}
     _init();
   }
 
@@ -110,8 +135,10 @@ class _CameraScreenState extends State<CameraScreen>
     _svcSub = Geolocator.getServiceStatusStream()
         .listen((_) => _initLocation(), onError: (_) {});
     _loadThumb();
-    await _initCamera();
-    await _initLocation();
+    if (_pos != null) _refresh(_pos!); // address/elevation/weather + tile
+    // Camera and GPS start in parallel: neither waits for the other.
+    unawaited(_initCamera());
+    unawaited(_initLocation());
   }
 
   // ---------- camera ----------
@@ -310,26 +337,35 @@ class _CameraScreenState extends State<CameraScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.inactive) {
+      // Screenshot, share sheet, permission dialog, incoming call UI:
+      // keep the controller alive so returning shows the live preview
+      // instantly instead of a black reload. Only stop interval shots.
+      _stopInterval();
+    } else if (state == AppLifecycleState.paused) {
       _stopInterval();
       _startGen++; // cancel any in-flight camera start
       if (_recording) {
         // Finish/save the video before releasing the controller.
-        _toggleRecord().whenComplete(() {
-          final c = _ctrl;
-          _ctrl = null;
-          c?.dispose();
-          if (mounted) setState(() {});
-        });
+        _toggleRecord().whenComplete(_disposeCamera);
       } else {
-        final c = _ctrl;
-        _ctrl = null;
-        c?.dispose();
-        if (mounted) setState(() {});
+        _disposeCamera();
       }
     } else if (state == AppLifecycleState.resumed) {
-      if (_ctrl == null) _initCamera();
+      final c = _ctrl;
+      if (c != null && c.value.isInitialized) {
+        if (mounted) setState(() {}); // preview still live, no re-init
+      } else {
+        _initCamera();
+      }
       _initLocation();
     }
+  }
+
+  void _disposeCamera() {
+    final c = _ctrl;
+    _ctrl = null;
+    c?.dispose();
+    if (mounted) setState(() {});
   }
 
   // ---------- location (permission + real-time stream, cached) ----------
@@ -417,8 +453,28 @@ class _CameraScreenState extends State<CameraScreen>
 
   void _onPos(Position p) {
     _pos = p;
+    LocationService.rememberPosition(p);
     _refresh(p);
+    _prefetchTile(p);
     if (mounted) setState(() {});
+  }
+
+  /// Warm the stamp map tile in the background (throttled: 20 s / 50 m)
+  /// so capture-time stamping never waits on the network.
+  void _prefetchTile(Position p) {
+    final now = DateTime.now();
+    final due = _prefetchAt == null ||
+        now.difference(_prefetchAt!).inSeconds >= 20 ||
+        (_prefetchPos != null &&
+            Geolocator.distanceBetween(_prefetchPos!.latitude,
+                    _prefetchPos!.longitude, p.latitude, p.longitude) >
+                50);
+    if (!due) return;
+    _prefetchAt = now;
+    _prefetchPos = p;
+    try {
+      StampService.prefetch(p.latitude, p.longitude, settings);
+    } catch (_) {}
   }
 
   String get _displayAddress =>
@@ -634,9 +690,41 @@ class _CameraScreenState extends State<CameraScreen>
       }) snap) async {
     try {
       var p = snap.pos;
-      p ??= await Geolocator.getCurrentPosition(
-              locationSettings: LocationService.settingsFor(settings))
-          .timeout(const Duration(seconds: 5));
+      if (p == null) {
+        try {
+          p = await Geolocator.getCurrentPosition(
+                  locationSettings: LocationService.settingsFor(settings))
+              .timeout(const Duration(seconds: 5));
+        } catch (_) {
+          // Slow/no GPS must never lose the photo: use the last known fix.
+          p = LocationService.cachedPosition ?? _pos;
+        }
+      }
+      if (p == null) {
+        _msg('No GPS fix yet \u2014 saved the original photo without a stamp');
+        final dir = await Store.photoDir();
+        final stamp = DateFormat('yyyyMMdd_HHmmss_SSS').format(snap.at);
+        final name = 'GPS_${stamp}_original.jpg';
+        final out = await File(shotPath).copy('${dir.path}/$name');
+        try {
+          await File(shotPath).delete();
+        } catch (_) {}
+        try {
+          await Gal.requestAccess();
+          await Gal.putImage(out.path, album: 'GPS Camera Pro');
+        } catch (_) {}
+        await Store.add(PhotoRecord(
+            path: out.path,
+            name: name,
+            address: snap.addr,
+            date: DateFormat('dd MMM yyyy hh:mm:ss a').format(snap.at),
+            note: snap.note,
+            lat: 0,
+            lon: 0,
+            alt: 0));
+        if (mounted) setState(() => _lastThumb = out.path);
+        return;
+      }
       var addr = snap.addr;
       var country = snap.country, countryCode = snap.countryCode;
       if (addr.isEmpty && snap.cfg.addressMode == 0) {
@@ -813,9 +901,77 @@ class _CameraScreenState extends State<CameraScreen>
     } catch (_) {}
   }
 
+  /// Errors/warnings as a banner at the TOP of the screen (overlay entry,
+  /// auto-dismisses, replaces any banner already showing).
   void _msg(String m) {
-    if (mounted)
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+    if (!mounted) return;
+    _bannerTimer?.cancel();
+    _banner?.remove();
+    _banner = null;
+    final top = MediaQuery.paddingOf(context).top;
+    final entry = OverlayEntry(
+      builder: (_) => Positioned(
+        top: top + 60,
+        left: 16,
+        right: 16,
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(begin: 0, end: 1),
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOut,
+          builder: (_, t, child) => Opacity(
+            opacity: t,
+            child: Transform.translate(
+                offset: Offset(0, -14 * (1 - t)), child: child),
+          ),
+          child: Material(
+            color: Colors.transparent,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                  decoration: BoxDecoration(
+                    color: const Color(0xD92A1414),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                        color: Colors.redAccent.withValues(alpha: .45)),
+                  ),
+                  child: Row(children: [
+                    const Icon(Icons.error_outline,
+                        color: Colors.redAccent, size: 20),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(m,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13.5,
+                              height: 1.3)),
+                    ),
+                  ]),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    _banner = entry;
+    try {
+      Overlay.of(context, rootOverlay: true).insert(entry);
+    } catch (_) {
+      _banner = null;
+      return;
+    }
+    _bannerTimer = Timer(const Duration(milliseconds: 3600), () {
+      if (_banner == entry) {
+        entry.remove();
+        _banner = null;
+      }
+    });
   }
 
   Future<void> _focus(Offset p, Size s) async {
@@ -836,197 +992,284 @@ class _CameraScreenState extends State<CameraScreen>
     _svcSub?.cancel();
     _compSub?.cancel();
     _magSub?.cancel();
+    _bannerTimer?.cancel();
+    _banner?.remove();
+    _banner = null;
     _ctrl?.dispose();
     super.dispose();
   }
 
   // ---------- UI ----------
+  // Full-screen preview fixed behind every control: top bar, HUD chips,
+  // quick/PRO panel, live-info chip, zoom dial/bar, mode bar and shutter
+  // are all overlays, so opening a panel never resizes the preview.
   @override
   Widget build(BuildContext context) {
     final c = _ctrl;
-    Widget body;
-    if (_camDenied) {
-      body = Center(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Icon(Icons.no_photography, color: Colors.white70, size: 64),
-          const SizedBox(height: 12),
-          const Text('Camera permission is required',
-              style: TextStyle(color: Colors.white)),
-          const SizedBox(height: 12),
-          FilledButton(
-              onPressed: openAppSettings, child: const Text('Open settings')),
-        ]),
-      );
-    } else if (c == null || !c.value.isInitialized) {
-      body = const Center(child: CircularProgressIndicator());
-    } else {
-      body = Column(children: [
-        _topBar(),
-        AnimatedCrossFade(
-          duration: const Duration(milliseconds: 220),
-          crossFadeState:
-              _quickOpen ? CrossFadeState.showSecond : CrossFadeState.showFirst,
-          firstChild: const SizedBox(width: double.infinity),
-          // Quick panel scrolls instead of overflowing the Column
-          // on short (landscape / split-screen) heights.
-          secondChild: ConstrainedBox(
-            constraints: BoxConstraints(
-                maxHeight: MediaQuery.sizeOf(context).height * 0.42),
-            child: SingleChildScrollView(child: _quickPanel()),
+    final ready = !_camDenied && c != null && c.value.isInitialized;
+    final size = MediaQuery.sizeOf(context);
+    final topPad = MediaQuery.paddingOf(context).top;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(fit: StackFit.expand, children: [
+        if (_camDenied)
+          Center(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Icon(Icons.no_photography, color: Colors.white70, size: 64),
+              const SizedBox(height: 12),
+              const Text('Camera permission is required',
+                  style: TextStyle(color: Colors.white)),
+              const SizedBox(height: 12),
+              FilledButton(
+                  onPressed: openAppSettings,
+                  child: const Text('Open settings')),
+            ]),
+          )
+        else if (!ready)
+          const Center(child: CircularProgressIndicator())
+        else ...[
+          _previewCover(c, size),
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (t) {
+                _tapPos = t.localPosition;
+                _tapSize = size;
+              },
+              onTap: () {
+                if (settings.tapAction == 1) {
+                  _shoot();
+                } else if (_tapPos != null && _tapSize != null) {
+                  _focus(_tapPos!, _tapSize!);
+                }
+              },
+              onScaleStart: (_) => _baseZoom = _zoom,
+              onScaleUpdate: (d) {
+                if (d.pointerCount >= 2) _setZoom(_baseZoom * d.scale);
+              },
+              child: const SizedBox.expand(),
+            ),
           ),
-        ),
-        Expanded(
-          child: Stack(alignment: Alignment.center, children: [
-            AspectRatio(
-              aspectRatio: 1 / c.value.aspectRatio,
-              child: LayoutBuilder(
-                builder: (ctx, bc) => GestureDetector(
-                  onTapDown: (t) {
-                    _tapPos = t.localPosition;
-                    _tapSize = bc.biggest;
-                  },
-                  onTap: () {
-                    if (settings.tapAction == 1) {
-                      _shoot();
-                    } else if (_tapPos != null && _tapSize != null) {
-                      _focus(_tapPos!, _tapSize!);
-                    }
-                  },
-                  onScaleStart: (_) => _baseZoom = _zoom,
-                  onScaleUpdate: (d) {
-                    if (d.pointerCount >= 2) {
-                      _setZoom(_baseZoom * d.scale);
-                    }
-                  },
-                  child: Stack(fit: StackFit.expand, children: [
-                    CameraPreview(c),
-                    if (settings.grid) CustomPaint(painter: _GridPainter()),
-                    AnimatedOpacity(
-                      opacity: _shutterFlash ? 0.85 : 0,
-                      duration: const Duration(milliseconds: 90),
-                      child: const ColoredBox(color: Colors.white),
-                    ),
-                  ]),
+          if (settings.grid)
+            Positioned.fill(
+                child:
+                    IgnorePointer(child: CustomPaint(painter: _GridPainter()))),
+          Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedOpacity(
+                opacity: _shutterFlash ? 0.85 : 0,
+                duration: const Duration(milliseconds: 90),
+                child: const ColoredBox(color: Colors.white),
+              ),
+            ),
+          ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: topPad + 120,
+            child: const IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.black54, Colors.transparent],
+                  ),
                 ),
               ),
             ),
-            Positioned(left: 8, right: 8, bottom: 8, child: _liveInfo()),
-            // All top HUD chips in one Wrap: on narrow screens they
-            // flow to a second line instead of overlapping each other.
-            Positioned(
-              top: 8,
-              left: 8,
-              right: 8,
-              child: Wrap(spacing: 6, runSpacing: 6, children: [
-                _accuracyChip(),
-                if (_recording)
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                        color: Colors.red.shade900,
-                        borderRadius: BorderRadius.circular(20)),
-                    child: Row(mainAxisSize: MainAxisSize.min, children: [
-                      const Icon(Icons.fiber_manual_record,
-                          color: Colors.white, size: 12),
-                      const SizedBox(width: 6),
-                      Text(
-                          '${(_recSeconds ~/ 60).toString().padLeft(2, '0')}:${(_recSeconds % 60).toString().padLeft(2, '0')}',
+          ),
+          const Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            height: 240,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
+                    colors: [Colors.black87, Colors.transparent],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: SafeArea(bottom: false, child: _topBar()),
+          ),
+          Positioned(
+            top: topPad + 56,
+            left: 12,
+            right: 12,
+            child: Wrap(spacing: 6, runSpacing: 6, children: [
+              _accuracyChip(),
+              if (_recording)
+                _hudChip(
+                  color: Colors.red.shade900,
+                  icon: Icons.fiber_manual_record,
+                  label:
+                      '${(_recSeconds ~/ 60).toString().padLeft(2, '0')}:${(_recSeconds % 60).toString().padLeft(2, '0')}',
+                ),
+              if (_intervalOn)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(20)),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    const Icon(Icons.timer_outlined,
+                        color: Colors.amber, size: 16),
+                    const SizedBox(width: 6),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 190),
+                      child: Text(
+                          'Interval \u2022 $_intervalCount shot(s) \u2022 next ${_intervalNext}s',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                               color: Colors.white, fontSize: 13)),
-                    ]),
-                  ),
-                if (_intervalOn)
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: BoxDecoration(
-                        color: Colors.black54,
-                        borderRadius: BorderRadius.circular(20)),
-                    child: Row(mainAxisSize: MainAxisSize.min, children: [
-                      const Icon(Icons.timer_outlined,
-                          color: Colors.amber, size: 16),
-                      const SizedBox(width: 6),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 190),
-                        child: Text(
-                            'Interval \u2022 $_intervalCount shot(s) \u2022 next ${_intervalNext}s',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 13)),
-                      ),
-                      const SizedBox(width: 6),
-                      GestureDetector(
-                        onTap: _stopInterval,
-                        child: const Icon(Icons.stop_circle_outlined,
-                            color: Colors.redAccent, size: 20),
-                      ),
-                    ]),
-                  ),
-                if (_processing > 0)
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                        color: Colors.black54,
-                        borderRadius: BorderRadius.circular(20)),
-                    child: Row(mainAxisSize: MainAxisSize.min, children: [
-                      const SizedBox(
-                          width: 12,
-                          height: 12,
-                          child: CircularProgressIndicator(strokeWidth: 2)),
-                      const SizedBox(width: 8),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 170),
-                        child: Text('Stamping $_processing photo(s)\u2026',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 12)),
-                      ),
-                    ]),
-                  ),
-              ]),
-            ),
-            if (_dialActive)
-              Positioned(
-                left: 8,
-                right: 8,
-                bottom: 54,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Column(mainAxisSize: MainAxisSize.min, children: [
-                    Text(_zoomLabel,
-                        style: const TextStyle(
-                            color: Colors.amber,
-                            fontSize: 30,
-                            fontWeight: FontWeight.bold)),
-                    SizedBox(
-                      width: 300,
-                      height: 64,
-                      child: CustomPaint(
-                          painter: _ZoomDialPainter(
-                        zoom: _onUltra ? 0.6 : _zoom,
-                        minZoom: _ultraIdx >= 0 && !_onFront ? 0.6 : _minZoom,
-                        maxZoom: max(_maxZoom, 2.0),
-                        stops: [for (final st in _stops) st.$2],
-                      )),
+                    ),
+                    const SizedBox(width: 6),
+                    GestureDetector(
+                      onTap: _stopInterval,
+                      child: const Icon(Icons.stop_circle_outlined,
+                          color: Colors.redAccent, size: 20),
                     ),
                   ]),
                 ),
+              if (_processing > 0)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(20)),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    const SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 2)),
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 170),
+                      child: Text('Stamping $_processing photo(s)\u2026',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 12)),
+                    ),
+                  ]),
+                ),
+            ]),
+          ),
+          if (_quickOpen || _proMode)
+            Positioned(
+              top: topPad + 96,
+              left: 12,
+              right: 12,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: size.height * 0.54),
+                child: SingleChildScrollView(
+                  child: _proMode ? _proPanel() : _quickPanel(),
+                ),
               ),
-            if (_countdown > 0)
-              Text('$_countdown',
-                  style: const TextStyle(color: Colors.white, fontSize: 96)),
-          ]),
-        ),
-        _zoomBar(),
-        _modeBar(),
-        _bottomBar(),
-      ]);
+            ),
+          if (!_dialActive)
+            Positioned(left: 12, right: 12, bottom: 186, child: _liveInfo()),
+          if (_dialActive)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 178,
+              child: IgnorePointer(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Text(_zoomLabel,
+                      style: const TextStyle(
+                          color: Colors.amber,
+                          fontSize: 30,
+                          fontWeight: FontWeight.bold,
+                          shadows: [
+                            Shadow(color: Colors.black87, blurRadius: 8)
+                          ])),
+                  const SizedBox(height: 2),
+                  SizedBox(
+                    width: 300,
+                    height: 64,
+                    child: CustomPaint(
+                        painter: _ZoomDialPainter(
+                      zoom: _onUltra ? 0.6 : _zoom,
+                      minZoom: _ultraIdx >= 0 && !_onFront ? 0.6 : _minZoom,
+                      maxZoom: max(_maxZoom, 2.0),
+                      stops: [for (final st in _stops) st.$2],
+                    )),
+                  ),
+                ]),
+              ),
+            ),
+          if (_countdown > 0)
+            Center(
+              child: Text('$_countdown',
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 96,
+                      shadows: [
+                        Shadow(color: Colors.black87, blurRadius: 16)
+                      ])),
+            ),
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            child: SafeArea(
+              top: false,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                _zoomBar(),
+                _modeBar(),
+                _bottomBar(),
+              ]),
+            ),
+          ),
+        ],
+      ]),
+    );
+  }
+
+  /// Preview sized to COVER the whole screen (center-cropped, no side
+  /// bars) at the camera's aspect ratio.
+  Widget _previewCover(CameraController c, Size screen) {
+    final pa = 1 / c.value.aspectRatio; // portrait preview w/h
+    final double w, h;
+    if (screen.width / screen.height > pa) {
+      w = screen.width;
+      h = screen.width / pa;
+    } else {
+      h = screen.height;
+      w = screen.height * pa;
     }
-    return Scaffold(backgroundColor: Colors.black, body: SafeArea(child: body));
+    return Center(
+      child: SizedBox(width: w, height: h, child: CameraPreview(c)),
+    );
+  }
+
+  Widget _hudChip(
+      {required Color color, required IconData icon, required String label}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration:
+          BoxDecoration(color: color, borderRadius: BorderRadius.circular(20)),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(icon, color: Colors.white, size: 12),
+        const SizedBox(width: 6),
+        Text(label, style: const TextStyle(color: Colors.white, fontSize: 13)),
+      ]),
+    );
   }
 
   /// GPS accuracy signal: green <=10 m, amber <=30 m, red worse/no fix.
@@ -1117,162 +1360,318 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
-  Widget _quickPanel() {
-    Widget row(String label, List<(String, bool, VoidCallback)> options) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 3),
-        child: Row(children: [
-          SizedBox(
-            width: 74,
-            child: Text(label,
-                style: const TextStyle(color: Colors.white70, fontSize: 12)),
+  /// Floating dark-glass card shared by the quick and PRO panels.
+  Widget _glassCard(Widget child) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+          decoration: BoxDecoration(
+            color: const Color(0xB3141418),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: Colors.white.withValues(alpha: .12)),
           ),
-          Expanded(
-            child: Wrap(spacing: 6, runSpacing: 4, children: [
-              for (final o in options)
-                GestureDetector(
-                  onTap: o.$3,
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 160),
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: o.$2 ? Colors.amber : Colors.white24,
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Text(o.$1,
-                        style: TextStyle(
-                            color: o.$2 ? Colors.black : Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold)),
-                  ),
-                ),
-            ]),
-          ),
-        ]),
-      );
-    }
+          child: child,
+        ),
+      ),
+    );
+  }
 
+  Widget _sectionLabel(String label, IconData icon) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 12, bottom: 8),
+      child: Row(children: [
+        Icon(icon, color: Colors.amber, size: 15),
+        const SizedBox(width: 6),
+        Text(label.toUpperCase(),
+            style: const TextStyle(
+                color: Colors.white60,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 1.6)),
+      ]),
+    );
+  }
+
+  /// Labeled icon tile/chip for the quick panel grid.
+  Widget _tile(String label, IconData icon, bool active, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+        decoration: BoxDecoration(
+          color: active ? Colors.amber : Colors.white.withValues(alpha: .09),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+              color:
+                  active ? Colors.amber : Colors.white.withValues(alpha: .10)),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 16, color: active ? Colors.black : Colors.white70),
+          const SizedBox(width: 6),
+          Text(label,
+              style: TextStyle(
+                  color: active ? Colors.black : Colors.white,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.bold)),
+        ]),
+      ),
+    );
+  }
+
+  Widget _quickPanel() {
     void pick(void Function() f) {
       setState(f);
       settings.save();
     }
 
-    return Container(
-      margin: const EdgeInsets.fromLTRB(10, 2, 10, 6),
-      padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
-      decoration: BoxDecoration(
-          color: Colors.white10, borderRadius: BorderRadius.circular(16)),
-      child: Column(children: [
-        row('Aspect', [
-          for (final e in {0: '1:1', 1: '4:3', 2: '16:9', 3: 'Full'}.entries)
-            (
-              e.value,
-              settings.aspectRatio == e.key,
-              () => pick(() => settings.aspectRatio = e.key)
-            ),
+    Widget group(String label, IconData icon, List<Widget> tiles) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        _sectionLabel(label, icon),
+        Wrap(spacing: 8, runSpacing: 8, children: tiles),
+      ]);
+    }
+
+    return _glassCard(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(children: [
+          const Icon(Icons.tune, color: Colors.amber, size: 18),
+          const SizedBox(width: 8),
+          const Text('Quick settings',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold)),
+          const Spacer(),
+          GestureDetector(
+            onTap: () => setState(() => _quickOpen = false),
+            child: const Icon(Icons.close, color: Colors.white60, size: 20),
+          ),
         ]),
-        row('Interval', [
+        group('Aspect ratio', Icons.aspect_ratio, [
+          _tile('1:1', Icons.crop_square, settings.aspectRatio == 0,
+              () => pick(() => settings.aspectRatio = 0)),
+          _tile('4:3', Icons.crop_3_2, settings.aspectRatio == 1,
+              () => pick(() => settings.aspectRatio = 1)),
+          _tile('16:9', Icons.crop_16_9, settings.aspectRatio == 2,
+              () => pick(() => settings.aspectRatio = 2)),
+          _tile('Full', Icons.fullscreen, settings.aspectRatio == 3,
+              () => pick(() => settings.aspectRatio = 3)),
+        ]),
+        group('Interval', Icons.timer_outlined, [
           for (final v in [0, 3, 5, 10, 30, 60])
-            (
-              v == 0 ? 'Off' : '${v}s',
-              settings.intervalSec == v,
-              () => pick(() {
-                    settings.intervalSec = v;
-                    if (v == 0) _stopInterval();
-                  })
-            ),
+            _tile(
+                v == 0 ? 'Off' : '${v}s',
+                Icons.schedule,
+                settings.intervalSec == v,
+                () => pick(() {
+                      settings.intervalSec = v;
+                      if (v == 0) _stopInterval();
+                    })),
           if (settings.intervalSec > 0 && !_videoMode)
-            (
-              _intervalOn ? '■ Stop' : '▶ Start',
-              _intervalOn,
-              () => setState(_toggleInterval)
-            ),
+            _tile(
+                _intervalOn ? 'Stop' : 'Start',
+                _intervalOn
+                    ? Icons.stop_circle_outlined
+                    : Icons.play_circle_outline,
+                _intervalOn,
+                () => setState(_toggleInterval)),
         ]),
-        row('Map', [
-          (
-            'Street',
-            settings.mapType == 0,
-            () => pick(() => settings.mapType = 0)
-          ),
-          (
-            'Satellite',
-            settings.mapType == 1,
-            () => pick(() => settings.mapType = 1)
-          ),
+        group('Map', Icons.map_outlined, [
+          _tile('Street', Icons.map, settings.mapType == 0,
+              () => pick(() => settings.mapType = 0)),
+          _tile('Satellite', Icons.satellite_alt, settings.mapType == 1,
+              () => pick(() => settings.mapType = 1)),
         ]),
-        row('Stamp', [
-          for (final e in {0: 'Auto', 1: 'Portrait', 2: 'Landscape'}.entries)
-            (
-              e.value,
-              settings.stampOrientation == e.key,
-              () => pick(() => settings.stampOrientation = e.key)
-            ),
-          (
-            '✎ Customize',
-            false,
-            () async {
-              await Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const StampEditorScreen()));
-              if (mounted) setState(() {});
-            }
-          ),
+        group('Stamp', Icons.branding_watermark_outlined, [
+          _tile(
+              'Auto',
+              Icons.screen_rotation_alt,
+              settings.stampOrientation == 0,
+              () => pick(() => settings.stampOrientation = 0)),
+          _tile(
+              'Portrait',
+              Icons.stay_current_portrait,
+              settings.stampOrientation == 1,
+              () => pick(() => settings.stampOrientation = 1)),
+          _tile(
+              'Landscape',
+              Icons.stay_current_landscape,
+              settings.stampOrientation == 2,
+              () => pick(() => settings.stampOrientation = 2)),
+          _tile('Customize', Icons.edit_outlined, false, () async {
+            await Navigator.push(context,
+                MaterialPageRoute(builder: (_) => const StampEditorScreen()));
+            if (mounted) setState(() {});
+          }),
         ]),
-        // Exposure slider (double-tap / 0 button resets). Session only.
-        if (_maxExposure > _minExposure)
-          Row(children: [
-            const SizedBox(
-              width: 74,
-              child: Text('Exposure',
-                  style: TextStyle(color: Colors.white70, fontSize: 12)),
-            ),
-            const Icon(Icons.brightness_low, color: Colors.white54, size: 16),
-            Expanded(
-              child: GestureDetector(
-                onDoubleTap: () => _setExposure(0),
-                child: Slider(
-                  value: _exposure,
-                  min: _minExposure,
-                  max: _maxExposure,
-                  activeColor: Colors.amber,
-                  onChanged: _setExposure,
-                ),
+        if (_maxExposure > _minExposure) ...[
+          _sectionLabel('Exposure', Icons.exposure),
+          _exposureSlider(),
+        ],
+      ],
+    ));
+  }
+
+  Widget _exposureSlider() {
+    return Row(children: [
+      const Icon(Icons.brightness_low, color: Colors.white54, size: 16),
+      Expanded(
+        child: GestureDetector(
+          onDoubleTap: () => _setExposure(0),
+          child: Slider(
+            value: _exposure,
+            min: _minExposure,
+            max: _maxExposure,
+            activeColor: Colors.amber,
+            inactiveColor: Colors.white24,
+            onChanged: _setExposure,
+          ),
+        ),
+      ),
+      const Icon(Icons.brightness_high, color: Colors.white54, size: 16),
+      const SizedBox(width: 8),
+      SizedBox(
+        width: 58,
+        child: Text(
+            '${_exposure >= 0 ? '+' : ''}${_exposure.toStringAsFixed(1)} EV',
+            style: const TextStyle(
+                color: Colors.amber,
+                fontSize: 12.5,
+                fontWeight: FontWeight.bold)),
+      ),
+      IconButton(
+        icon: const Icon(Icons.restart_alt, color: Colors.white70, size: 18),
+        tooltip: 'Reset exposure',
+        visualDensity: VisualDensity.compact,
+        onPressed: () => _setExposure(0),
+      ),
+    ]);
+  }
+
+  /// Stock-style vertical value tile (big value, label below).
+  Widget _valueTile(String value, String label,
+      {bool active = false, bool auto = false, VoidCallback? onTap}) {
+    final tile = Container(
+      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
+      decoration: BoxDecoration(
+        color: active
+            ? Colors.amber.withValues(alpha: .16)
+            : Colors.white.withValues(alpha: .07),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+            color: active
+                ? Colors.amber.withValues(alpha: .7)
+                : Colors.white.withValues(alpha: .10)),
+      ),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Text(value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+                color: active ? Colors.amber : Colors.white,
+                fontSize: 19,
+                fontWeight: FontWeight.bold)),
+        const SizedBox(height: 3),
+        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          if (auto) ...[
+            Container(
+              width: 14,
+              height: 14,
+              decoration: const BoxDecoration(
+                  color: Colors.white, shape: BoxShape.circle),
+              child: const Center(
+                child: Text('A',
+                    style: TextStyle(
+                        color: Colors.black,
+                        fontSize: 9,
+                        fontWeight: FontWeight.bold)),
               ),
             ),
-            const Icon(Icons.brightness_high, color: Colors.white54, size: 16),
-            SizedBox(
-              width: 52,
-              child: Text(
-                  '${_exposure >= 0 ? '+' : ''}${_exposure.toStringAsFixed(1)} EV',
-                  style: const TextStyle(color: Colors.amber, fontSize: 12)),
-            ),
-            IconButton(
-              icon: const Icon(Icons.restart_alt,
-                  color: Colors.white70, size: 18),
-              tooltip: 'Reset exposure',
-              onPressed: () => _setExposure(0),
-            ),
-          ]),
-        // Pro mode: exposure (above) + focus/exposure lock + zoom readout.
-        // The camera plugin exposes no ISO/shutter/white-balance control,
-        // so those are intentionally not faked here.
-        row('Pro', [
-          (
-            _proMode ? 'PRO On' : 'PRO Off',
-            _proMode,
-            () => setState(() => _proMode = !_proMode)
-          ),
-          if (_proMode) ...[
-            (
-              _focusLocked ? 'Focus locked' : 'Focus auto',
-              _focusLocked,
-              () => _setFocusLock(!_focusLocked)
-            ),
-            ('Zoom $_zoomLabel', false, () {}),
+            const SizedBox(width: 4),
           ],
+          Flexible(
+            child: Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white60, fontSize: 11.5)),
+          ),
         ]),
       ]),
     );
+    return Expanded(
+      child: onTap == null
+          ? Opacity(opacity: auto ? .75 : 1, child: tile)
+          : GestureDetector(onTap: onTap, child: tile),
+    );
+  }
+
+  /// PRO panel, stock-camera style. Real controls only: EV offset slider,
+  /// focus/exposure lock (tap preview to focus), zoom readout. The camera
+  /// plugin cannot set ISO / white balance / shutter speed, so those are
+  /// shown as read-only Auto tiles \u2014 never fake sliders.
+  Widget _proPanel() {
+    return _glassCard(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(children: [
+          const Text('PRO',
+              style: TextStyle(
+                  color: Colors.amber,
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: 2)),
+          const SizedBox(width: 8),
+          const Text('Manual controls',
+              style: TextStyle(color: Colors.white54, fontSize: 12.5)),
+          const Spacer(),
+          GestureDetector(
+            onTap: () => setState(() => _proMode = false),
+            child: const Icon(Icons.close, color: Colors.white60, size: 20),
+          ),
+        ]),
+        const SizedBox(height: 14),
+        Row(children: [
+          _valueTile(
+              '${_exposure >= 0 ? '+' : ''}${_exposure.toStringAsFixed(1)}',
+              'EV',
+              active: _exposure != 0,
+              onTap: () => _setExposure(0)),
+          const SizedBox(width: 8),
+          _valueTile(_focusLocked ? 'Locked' : 'Auto', 'Focus',
+              active: _focusLocked,
+              auto: !_focusLocked,
+              onTap: () => _setFocusLock(!_focusLocked)),
+          const SizedBox(width: 8),
+          _valueTile(_zoomLabel, 'Zoom'),
+        ]),
+        const SizedBox(height: 8),
+        Row(children: [
+          _valueTile('Auto', 'ISO', auto: true),
+          const SizedBox(width: 8),
+          _valueTile('Auto', 'WB', auto: true),
+          const SizedBox(width: 8),
+          _valueTile('Auto', 'Shutter', auto: true),
+        ]),
+        if (_maxExposure > _minExposure) ...[
+          _sectionLabel('Exposure (EV)', Icons.exposure),
+          _exposureSlider(),
+        ],
+        const SizedBox(height: 10),
+        const Text(
+          'Tap the preview to focus; tap Focus to lock focus & exposure. '
+          'ISO, white balance and shutter are device-controlled (Auto) \u2014 '
+          'this camera API cannot set them, so they are not faked here.',
+          style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.4),
+        ),
+      ],
+    ));
   }
 
   Widget _modeBar() {
@@ -1305,7 +1704,7 @@ class _CameraScreenState extends State<CameraScreen>
           GestureDetector(
             onTap: () => setState(() {
               _proMode = !_proMode;
-              if (_proMode) _quickOpen = true;
+              if (_proMode) _quickOpen = false;
             }),
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 180),
@@ -1406,7 +1805,10 @@ class _CameraScreenState extends State<CameraScreen>
           constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
           icon:
               Icon(Icons.tune, color: _quickOpen ? Colors.amber : Colors.white),
-          onPressed: () => setState(() => _quickOpen = !_quickOpen)),
+          onPressed: () => setState(() {
+                _quickOpen = !_quickOpen;
+                if (_quickOpen) _proMode = false;
+              })),
       IconButton(
           visualDensity: VisualDensity.compact,
           padding: EdgeInsets.zero,
@@ -1427,21 +1829,28 @@ class _CameraScreenState extends State<CameraScreen>
     ]);
   }
 
-  Widget _card(String t) => Container(
-        padding: const EdgeInsets.all(8),
-        decoration: BoxDecoration(
-            color: Colors.black54, borderRadius: BorderRadius.circular(8)),
-        // Long manual address must not grow over the whole preview.
-        child: Text(t,
-            maxLines: 5,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-                color: Colors.white, fontSize: 12, height: 1.35)),
-      );
-
+  /// Single clean live-info chip: at most 3 lines, never garbled/overlapping.
   Widget _liveInfo() {
+    Widget chip(Widget child, {Color? bg}) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: bg ?? const Color(0xA6121216),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: Colors.white.withValues(alpha: .12)),
+            ),
+            child: child,
+          ),
+        ),
+      );
+    }
+
     if (_loc != _Loc.ok) {
-      String msg = 'Checking location...', label = '';
+      String msg = 'Checking location\u2026', label = '';
       VoidCallback? act;
       if (_loc == _Loc.serviceOff) {
         msg = 'GPS is turned off';
@@ -1456,43 +1865,67 @@ class _CameraScreenState extends State<CameraScreen>
         label = 'Allow';
         act = () => _initLocation(ask: true);
       }
-      return Container(
-        padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
-        decoration: BoxDecoration(
-            color: Colors.red.shade900, borderRadius: BorderRadius.circular(8)),
-        child: Row(children: [
+      return chip(
+        Row(children: [
           const Icon(Icons.location_off, color: Colors.white, size: 18),
           const SizedBox(width: 8),
           Expanded(
               child: Text(msg,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white, fontSize: 13))),
-          if (act != null) TextButton(onPressed: act, child: Text(label)),
+          if (act != null)
+            TextButton(
+                onPressed: act,
+                style: TextButton.styleFrom(
+                    foregroundColor: Colors.amber,
+                    visualDensity: VisualDensity.compact),
+                child: Text(label)),
         ]),
+        bg: const Color(0xB35A1414),
       );
     }
     final p = _pos;
-    if (p == null) return _card('Getting GPS fix...');
+    if (p == null) {
+      return chip(const Row(children: [
+        SizedBox(
+            width: 14,
+            height: 14,
+            child:
+                CircularProgressIndicator(strokeWidth: 2, color: Colors.amber)),
+        SizedBox(width: 10),
+        Text('Getting GPS fix\u2026',
+            style: TextStyle(color: Colors.white, fontSize: 13)),
+      ]));
+    }
     final w = _wx;
-    return _card([
+    final lines = <String>[
       if (_displayAddress.isNotEmpty) _displayAddress,
       fmtCoord(p.latitude, p.longitude, settings.coordFormat),
-      '${compassName(_heading)} ${((_heading + 360) % 360).round()}°  |  ±${p.accuracy.round()} m  |  Alt ${(_elevation ?? p.altitude).round()} m${_elevation != null ? ' above sea level' : ''}',
-      if (w != null)
-        '${w.$1.toStringAsFixed(1)}°C  •  ${w.$2.round()}%  •  wind ${w.$4.toStringAsFixed(0)} km/h',
-    ].join('\n'));
+      [
+        '${compassName(_heading)} ${((_heading + 360) % 360).round()}\u00b0',
+        '\u00b1${p.accuracy.round()} m',
+        'Alt ${(_elevation ?? p.altitude).round()} m',
+        if (w != null) '${w.$1.toStringAsFixed(1)}\u00b0C',
+      ].join('  \u2022  '),
+    ];
+    return chip(Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const Padding(
+        padding: EdgeInsets.only(top: 1),
+        child: Icon(Icons.location_on, color: Colors.amber, size: 17),
+      ),
+      const SizedBox(width: 8),
+      Expanded(
+        child: Text(lines.join('\n'),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+                color: Colors.white, fontSize: 12.5, height: 1.35)),
+      ),
+    ]));
   }
 
-  Future<void> _openThumb() async {
-    final t = _lastThumb;
-    if (t != null && File(t).existsSync()) {
-      // Open latest photo/video in the phone's default gallery app.
-      if (await DeviceService.openInGallery(t)) return;
-    }
-    if (!mounted) return;
-    await Navigator.push(
-        context, MaterialPageRoute(builder: (_) => const GalleryScreen()));
-    _loadThumb();
-  }
+  void _openThumb() => _openInAppGallery();
 
   void _openInAppGallery() {
     Navigator.push(
@@ -1634,7 +2067,7 @@ class _ZoomDialPainter extends CustomPainter {
     final center = Offset(size.width / 2, size.height + 90);
     const radius = 150.0;
     Offset at(double t, double r) {
-      final a = pi * (1.25 - 0.5 * t); // sweep across the top of the arc
+      final a = pi * (0.75 - 0.5 * t); // 135 deg -> 90 -> 45 across the top
       return center + Offset(cos(a) * r, -sin(a) * r);
     }
 
