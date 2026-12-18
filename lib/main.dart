@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'camera/camera_screen.dart';
+import 'splash/splash_screen.dart';
 import 'services/settings.dart';
 import 'theme/app_theme.dart';
 
@@ -21,8 +21,12 @@ class GpsCameraApp extends StatelessWidget {
           debugShowCheckedModeBanner: false,
           theme: AppTheme.light(),
           darkTheme: AppTheme.dark(),
-          themeMode: const [ThemeMode.system, ThemeMode.light, ThemeMode.dark][settings.themeMode],
-          home: const CameraScreen(),
+          themeMode: const [
+            ThemeMode.system,
+            ThemeMode.light,
+            ThemeMode.dark
+          ][settings.themeMode.clamp(0, 2)],
+          home: const SplashScreen(),
         ),
       );
 }
