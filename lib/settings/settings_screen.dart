@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
@@ -15,73 +16,309 @@ const _privacyUrl = privacyUrl;
 const _githubUrl = githubUrl;
 const _linkedinUrl = linkedinUrl;
 
-class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
-  @override
-  State<SettingsScreen> createState() => _SettingsScreenState();
+// Settings always uses the dark glass design (settings-preview-1/2),
+// regardless of the app theme chosen inside it.
+const _bg = Color(0xFF0D1620);
+const _panel = Color(0xFF16232F);
+const _cyan = Color(0xFF00D4F5);
+const _green = Color(0xFF22C55E);
+const _muted = Color(0xFF9FB3C8);
+const _value = Color(0xFFA8C8E0);
+const _glassFill = Color(0x14FFFFFF); // white 8%
+const _glassBorder = Color(0x24FFFFFF); // white 14%
+
+/// Top-of-screen message (errors/info in Settings never use a bottom
+/// SnackBar). Local overlay until/unless helpers.dart grows a shared
+/// showTopMessage.
+OverlayEntry? _topEntry;
+Timer? _topTimer;
+void _showTopMessage(BuildContext context, String message,
+    {bool error = false}) {
+  final overlay = Overlay.maybeOf(context);
+  if (overlay == null) return;
+  _topTimer?.cancel();
+  _topEntry?.remove();
+  final entry = OverlayEntry(
+    builder: (c) => Positioned(
+      top: MediaQuery.paddingOf(c).top + 12,
+      left: 16,
+      right: 16,
+      child: Material(
+        color: Colors.transparent,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+          decoration: BoxDecoration(
+            color: const Color(0xF21B2836),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+                color: error ? const Color(0xFFF87171) : _cyan, width: 1),
+            boxShadow: const [
+              BoxShadow(
+                  color: Color(0x66000000),
+                  blurRadius: 18,
+                  offset: Offset(0, 6))
+            ],
+          ),
+          child: Row(children: [
+            Icon(error ? Icons.error_outline : Icons.check_circle_outline,
+                color: error ? const Color(0xFFF87171) : _green, size: 20),
+            const SizedBox(width: 10),
+            Expanded(
+                child: Text(message,
+                    style: const TextStyle(color: Colors.white, fontSize: 14))),
+          ]),
+        ),
+      ),
+    ),
+  );
+  _topEntry = entry;
+  overlay.insert(entry);
+  _topTimer = Timer(const Duration(milliseconds: 3200), () {
+    if (_topEntry == entry) {
+      entry.remove();
+      _topEntry = null;
+    }
+  });
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+ThemeData _settingsTheme() => ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.dark,
+      scaffoldBackgroundColor: _bg,
+      colorScheme: const ColorScheme.dark(
+        primary: _cyan,
+        onPrimary: Color(0xFF06222B),
+        secondary: _green,
+        surface: _panel,
+        onSurface: Colors.white,
+      ),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: _bg,
+        foregroundColor: Colors.white,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        centerTitle: false,
+        titleTextStyle: TextStyle(
+            color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold),
+      ),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith((s) =>
+            s.contains(WidgetState.selected)
+                ? Colors.white
+                : const Color(0xFFCBD5E1)),
+        trackColor: WidgetStateProperty.resolveWith((s) =>
+            s.contains(WidgetState.selected)
+                ? _green
+                : const Color(0xFF3A4756)),
+        trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
+      ),
+      sliderTheme: const SliderThemeData(
+        activeTrackColor: _cyan,
+        thumbColor: _cyan,
+        inactiveTrackColor: Color(0x33FFFFFF),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: const Color(0x0DFFFFFF),
+        labelStyle: const TextStyle(color: _muted),
+        hintStyle: const TextStyle(color: Color(0xFF6E8299)),
+        helperStyle: const TextStyle(color: _muted),
+        border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: const BorderSide(color: _glassBorder)),
+        enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: const BorderSide(color: _glassBorder)),
+        focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: const BorderSide(color: _cyan)),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+              backgroundColor: _cyan,
+              foregroundColor: const Color(0xFF06222B),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14)))),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+          style: OutlinedButton.styleFrom(
+              foregroundColor: _value,
+              side: const BorderSide(color: _glassBorder),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14)))),
+      dialogTheme: DialogThemeData(
+        backgroundColor: _panel,
+        titleTextStyle: const TextStyle(
+            color: Colors.white, fontSize: 19, fontWeight: FontWeight.bold),
+        contentTextStyle: const TextStyle(color: _muted, fontSize: 14.5),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+      ),
+      chipTheme: ChipThemeData(
+        backgroundColor: _glassFill,
+        selectedColor: _cyan,
+        labelStyle: const TextStyle(color: Colors.white),
+        secondaryLabelStyle: const TextStyle(color: Color(0xFF06222B)),
+        side: const BorderSide(color: _glassBorder),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+    );
+
+/// Shared dark-glass building blocks for every Settings page.
+mixin _SettingsUi<T extends StatefulWidget> on State<T> {
   @override
   void dispose() {
     settings.save();
     super.dispose();
   }
 
-  Widget _h(String t) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
-        child: Text(t,
-            style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                color: Theme.of(context).colorScheme.primary,
-                fontWeight: FontWeight.bold)),
+  Widget shell(String title, List<Widget> children) => Theme(
+        data: _settingsTheme(),
+        child: Scaffold(
+          backgroundColor: _bg,
+          appBar: AppBar(title: Text(title)),
+          body: ListView(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
+              children: children),
+        ),
       );
 
-  Widget _card(List<Widget> c) => Card(
-      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-      child: Column(children: c));
+  Widget h(String t) => Padding(
+        padding: const EdgeInsets.fromLTRB(4, 18, 4, 9),
+        child: Text(t.toUpperCase(),
+            style: const TextStyle(
+                color: _cyan,
+                fontSize: 13,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 0.8)),
+      );
 
-  Widget _sw(String t, bool v, void Function(bool) f) => SwitchListTile(
-      title: Text(t), value: v, onChanged: (x) => setState(() => f(x)));
-
-  Widget _dd<T>(String t, T v, Map<T, String> m, void Function(T) f) =>
-      ListTile(
-        title: Text(t),
-        // Long labels (map provider / template) ellipsize inside a
-        // bounded trailing width instead of overflowing the tile.
-        trailing: ConstrainedBox(
-          constraints:
-              BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.52),
-          child: DropdownButton<T>(
-            value: v,
-            isExpanded: true,
-            underline: const SizedBox(),
-            items: [
-              for (final e in m.entries)
-                DropdownMenuItem(
-                    value: e.key,
-                    child: Text(e.value,
-                        maxLines: 1, overflow: TextOverflow.ellipsis))
-            ],
-            onChanged: (x) {
-              if (x != null) setState(() => f(x));
-            },
+  Widget glass(Widget child,
+          {EdgeInsetsGeometry padding =
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+          VoidCallback? onTap}) =>
+      Container(
+        margin: const EdgeInsets.only(bottom: 10),
+        decoration: BoxDecoration(
+          color: _glassFill,
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(color: _glassBorder),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(22),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: Padding(padding: padding, child: child),
           ),
         ),
       );
 
-  Future<void> _open(String url) async {
+  Widget sw(String t, bool v, void Function(bool) f) => glass(
+        Row(children: [
+          Expanded(
+              child: Text(t,
+                  style: const TextStyle(color: Colors.white, fontSize: 16))),
+          Switch(value: v, onChanged: (x) => setState(() => f(x))),
+        ]),
+        padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
+        onTap: () => setState(() => f(!v)),
+      );
+
+  Widget dd<T2>(String t, T2 v, Map<T2, String> m, void Function(T2) f) =>
+      glass(
+        Row(children: [
+          Expanded(
+              child: Text(t,
+                  style: const TextStyle(color: Colors.white, fontSize: 16))),
+          ConstrainedBox(
+            constraints: BoxConstraints(
+                maxWidth: MediaQuery.sizeOf(context).width * 0.5),
+            child: DropdownButton<T2>(
+              value: v,
+              isExpanded: true,
+              alignment: Alignment.centerRight,
+              underline: const SizedBox(),
+              dropdownColor: _panel,
+              borderRadius: BorderRadius.circular(16),
+              icon: const Icon(Icons.arrow_drop_down, color: _muted),
+              style: const TextStyle(color: _value, fontSize: 15),
+              selectedItemBuilder: (c) => [
+                for (final e in m.entries)
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: Text(e.value,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: _value, fontSize: 15)),
+                  )
+              ],
+              items: [
+                for (final e in m.entries)
+                  DropdownMenuItem(
+                      value: e.key,
+                      child: Text(e.value,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white)))
+              ],
+              onChanged: (x) {
+                if (x != null) setState(() => f(x));
+              },
+            ),
+          ),
+        ]),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+      );
+
+  Widget field(String label, String initial, void Function(String) f,
+          {String? hint}) =>
+      glass(
+        TextFormField(
+          initialValue: initial,
+          style: const TextStyle(color: Colors.white),
+          decoration: InputDecoration(labelText: label, hintText: hint),
+          onChanged: f,
+        ),
+        padding: const EdgeInsets.all(12),
+      );
+
+  Widget actionRow(IconData icon, String title,
+          {String? subtitle, String? trailing, VoidCallback? onTap}) =>
+      glass(
+        Row(children: [
+          Icon(icon, color: _cyan, size: 22),
+          const SizedBox(width: 14),
+          Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title,
+                  style: const TextStyle(color: Colors.white, fontSize: 16)),
+              if (subtitle != null)
+                Text(subtitle,
+                    style: const TextStyle(color: _muted, fontSize: 13)),
+            ]),
+          ),
+          if (trailing != null)
+            Text(trailing, style: const TextStyle(color: _value, fontSize: 15))
+          else if (onTap != null)
+            const Icon(Icons.chevron_right, color: _muted),
+        ]),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 15),
+        onTap: onTap,
+      );
+
+  Future<void> openLink(String url) async {
     var ok = false;
     try {
       ok =
           await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
     } catch (_) {}
     if (!ok && mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Could not open link')));
+      _showTopMessage(context, 'Could not open link', error: true);
     }
   }
 
-  void _privacyDialog() {
+  void privacyDialog() {
     showDialog(
       context: context,
       builder: (c) => AlertDialog(
@@ -107,344 +344,480 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(c), child: const Text('Close')),
+              onPressed: () => Navigator.pop(c),
+              child: const Text('Close', style: TextStyle(color: _muted))),
           FilledButton(
               onPressed: () {
                 Navigator.pop(c);
-                _open(_privacyUrl);
+                openLink(_privacyUrl);
               },
               child: const Text('Full policy')),
         ],
       ),
     );
   }
+}
 
-  Widget _social(
-      String initials, String label, String handle, String url, Color color,
-      {String? asset}) {
-    return ListTile(
-      leading: asset != null
-          ? SizedBox(
-              width: 40,
-              height: 40,
-              child: Image.asset(asset, fit: BoxFit.contain),
-            )
-          : CircleAvatar(
-              backgroundColor: color,
-              child: Text(initials,
+/// Settings home: category tiles, each opening its own page.
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> with _SettingsUi {
+  Widget _category(IconData icon, String title, String subtitle, Widget page) =>
+      glass(
+        Row(children: [
+          Container(
+            width: 46,
+            height: 46,
+            decoration: BoxDecoration(
+              color: _cyan.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(15),
+              border: Border.all(color: _cyan.withValues(alpha: 0.35)),
+            ),
+            child: Icon(icon, color: _cyan, size: 24),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title,
                   style: const TextStyle(
                       color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13)),
-            ),
-      title: Text(label),
-      subtitle: Text(handle, maxLines: 1, overflow: TextOverflow.ellipsis),
-      trailing: const Icon(Icons.open_in_new, size: 18),
-      onTap: () => _open(url),
-    );
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600)),
+              const SizedBox(height: 2),
+              Text(subtitle,
+                  style: const TextStyle(color: _muted, fontSize: 13)),
+            ]),
+          ),
+          const Icon(Icons.chevron_right, color: _muted),
+        ]),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+        onTap: () async {
+          await Navigator.push(
+              context, MaterialPageRoute(builder: (_) => page));
+          settings.save();
+          if (mounted) setState(() {});
+        },
+      );
+
+  @override
+  Widget build(BuildContext context) => shell('Settings', [
+        const SizedBox(height: 8),
+        _category(
+            Icons.photo_camera_outlined,
+            'Camera',
+            'Quality, grid, shutter, actions, interval',
+            const _CameraSettingsPage()),
+        _category(
+            Icons.palette_outlined,
+            'Theme & Customize',
+            'Theme, stamp editor, fields, design, author',
+            const _CustomizeSettingsPage()),
+        _category(Icons.map_outlined, 'Map & API',
+            'Map provider, API keys, offline maps', const _MapSettingsPage()),
+        _category(Icons.gps_fixed, 'GPS', 'Accuracy, coordinates, address',
+            const _GpsSettingsPage()),
+        _category(Icons.info_outline, 'About & Developer',
+            'Version, share, privacy, developer', const _AboutSettingsPage()),
+      ]);
+}
+
+class _CameraSettingsPage extends StatefulWidget {
+  const _CameraSettingsPage();
+  @override
+  State<_CameraSettingsPage> createState() => _CameraSettingsPageState();
+}
+
+class _CameraSettingsPageState extends State<_CameraSettingsPage>
+    with _SettingsUi {
+  @override
+  Widget build(BuildContext context) {
+    final s = settings;
+    return shell('Camera', [
+      h('Camera'),
+      dd<int>('Photo quality', s.quality, {0: 'High', 1: 'Very high', 2: 'Max'},
+          (v) => s.quality = v),
+      sw('Grid', s.grid, (v) => s.grid = v),
+      sw('Shutter sound', s.shutterSound, (v) => s.shutterSound = v),
+      sw('Haptic feedback', s.haptic, (v) => s.haptic = v),
+      dd<int>(
+          'Volume button action',
+          s.volumeAction,
+          {0: 'Capture photo', 1: 'Control volume', 2: 'Zoom control'},
+          (v) => s.volumeAction = v),
+      dd<int>('Screen tap action', s.tapAction,
+          {0: 'Focus', 1: 'Capture photo'}, (v) => s.tapAction = v),
+      dd<int>('Aspect ratio', s.aspectRatio,
+          {0: '1:1', 1: '4:3', 2: '16:9', 3: 'Full'}, (v) => s.aspectRatio = v),
+      dd<int>(
+          'Interval shooting',
+          s.intervalSec,
+          {
+            0: 'Off',
+            3: 'Every 3 s',
+            5: 'Every 5 s',
+            10: 'Every 10 s',
+            30: 'Every 30 s',
+            60: 'Every 60 s'
+          },
+          (v) => s.intervalSec = v),
+    ]);
   }
+}
+
+class _CustomizeSettingsPage extends StatefulWidget {
+  const _CustomizeSettingsPage();
+  @override
+  State<_CustomizeSettingsPage> createState() => _CustomizeSettingsPageState();
+}
+
+class _CustomizeSettingsPageState extends State<_CustomizeSettingsPage>
+    with _SettingsUi {
+  Widget _slider(String label, String value, double v, double min, double max,
+          void Function(double) f) =>
+      glass(
+        Column(children: [
+          Row(children: [
+            Expanded(
+                child: Text(label,
+                    style: const TextStyle(color: Colors.white, fontSize: 16))),
+            Text(value, style: const TextStyle(color: _value, fontSize: 15)),
+          ]),
+          Slider(
+              value: v.clamp(min, max),
+              min: min,
+              max: max,
+              onChanged: (x) => setState(() => f(x))),
+        ]),
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      );
 
   @override
   Widget build(BuildContext context) {
     final s = settings;
-    return Scaffold(
-      appBar: AppBar(title: const Text('Settings')),
-      body: ListView(padding: const EdgeInsets.only(bottom: 24), children: [
-        _h('Appearance'),
-        _card([
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: SegmentedButton<int>(
-                segments: const [
-                  ButtonSegment(
-                      value: 0,
-                      icon: Icon(Icons.brightness_auto),
-                      label: Text('System')),
-                  ButtonSegment(
-                      value: 1,
-                      icon: Icon(Icons.light_mode),
-                      label: Text('Light')),
-                  ButtonSegment(
-                      value: 2,
-                      icon: Icon(Icons.dark_mode),
-                      label: Text('Dark')),
-                ],
-                selected: {s.themeMode},
-                onSelectionChanged: (v) {
-                  setState(() => s.themeMode = v.first);
-                  s.changed();
-                },
+    return shell('Theme & Customize', [
+      h('Appearance'),
+      glass(
+        Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: SegmentedButton<int>(
+              style: SegmentedButton.styleFrom(
+                backgroundColor: const Color(0x0DFFFFFF),
+                foregroundColor: _muted,
+                selectedBackgroundColor: _cyan,
+                selectedForegroundColor: const Color(0xFF06222B),
+                side: const BorderSide(color: _glassBorder),
               ),
+              segments: const [
+                ButtonSegment(
+                    value: 0,
+                    icon: Icon(Icons.brightness_auto),
+                    label: Text('System')),
+                ButtonSegment(
+                    value: 1,
+                    icon: Icon(Icons.light_mode),
+                    label: Text('Light')),
+                ButtonSegment(
+                    value: 2, icon: Icon(Icons.dark_mode), label: Text('Dark')),
+              ],
+              selected: {s.themeMode},
+              onSelectionChanged: (v) {
+                setState(() => s.themeMode = v.first);
+                s.changed();
+              },
             ),
           ),
-        ]),
-        _h('Camera'),
-        _card([
-          _dd<int>('Photo quality', s.quality,
-              {0: 'High', 1: 'Very high', 2: 'Max'}, (v) => s.quality = v),
-          _sw('Grid', s.grid, (v) => s.grid = v),
-          _sw('Shutter sound', s.shutterSound, (v) => s.shutterSound = v),
-          _sw('Haptic feedback', s.haptic, (v) => s.haptic = v),
-          _dd<int>(
-              'Volume button action',
-              s.volumeAction,
-              {0: 'Capture photo', 1: 'Control volume', 2: 'Zoom control'},
-              (v) => s.volumeAction = v),
-          _dd<int>('Screen tap action', s.tapAction,
-              {0: 'Focus', 1: 'Capture photo'}, (v) => s.tapAction = v),
-          _dd<int>(
-              'Aspect ratio',
-              s.aspectRatio,
-              {0: '1:1', 1: '4:3', 2: '16:9', 3: 'Full'},
-              (v) => s.aspectRatio = v),
-          _dd<int>(
-              'Interval shooting',
-              s.intervalSec,
-              {
-                0: 'Off',
-                3: 'Every 3 s',
-                5: 'Every 5 s',
-                10: 'Every 10 s',
-                30: 'Every 30 s',
-                60: 'Every 60 s'
-              },
-              (v) => s.intervalSec = v),
-        ]),
-        _h('Address'),
-        _card([
-          _dd<int>('Address mode', s.addressMode,
-              {0: 'Auto detect (GPS)', 1: 'Manual'}, (v) => s.addressMode = v),
-          if (s.addressMode == 1)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
-              child: TextFormField(
-                  initialValue: s.manualAddress,
-                  decoration: const InputDecoration(
-                      labelText: 'Manual address',
-                      hintText: 'e.g. House 12, Road 5, Dhaka'),
-                  onChanged: (v) => s.manualAddress = v),
-            ),
-        ]),
-        _h('Map'),
-        _card([
-          _dd<int>('Map type', s.mapType, {0: 'Street', 1: 'Satellite'},
-              (v) => s.mapType = v),
-          _dd<int>(
-              'Map provider',
-              s.mapProvider,
-              {
-                0: 'OpenStreetMap (free)',
-                1: 'Carto Voyager (free key)',
-                2: 'Google Maps (own API key)'
-              },
-              (v) => s.mapProvider = v),
-          if (s.mapProvider == 1)
-            const _ApiKeySetup(key: ValueKey('carto'), provider: 1),
-          if (s.mapProvider == 2)
-            const _ApiKeySetup(key: ValueKey('google'), provider: 2),
-        ]),
-        _h('Offline maps'),
-        _card([const _OfflineMaps()]),
-        _h('Stamp editor'),
-        _card([
-          ListTile(
-            leading: const Icon(Icons.design_services_outlined),
-            title: const Text('Customize stamp'),
-            subtitle: const Text(
-                'Live preview, templates, colors, every info field, order'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () async {
-              await Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const StampEditorScreen()));
-              if (mounted) setState(() {});
-            },
-          ),
-        ]),
-        _h('Stamp fields'),
-        _card([
-          _sw('Mini map', s.showMap, (v) => s.showMap = v),
-          _sw('Location data', s.showLocation, (v) {
-            s.showLocation = v;
-            s.showAddress = s.showCoords = v;
-            s.showAltitude = s.showAccuracy = s.showPlusCode = v;
-          }),
-          _sw('Compass', s.showCompass, (v) => s.showCompass = v),
-          _sw('Weather', s.showWeather, (v) => s.showWeather = v),
-          _sw('Sensor data', s.showSensor, (v) => s.showSensor = v),
-          _sw('Logo', s.showLogo, (v) => s.showLogo = v),
-          _sw('QR code (Google Maps link)', s.showQr, (v) => s.showQr = v),
-          _sw('Author', s.showAuthor, (v) => s.showAuthor = v),
-          _sw('Note', s.showNote, (v) => s.showNote = v),
-        ]),
-        _h('Author & note'),
-        _card([
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
-            child: TextFormField(
-                initialValue: s.author,
-                decoration: const InputDecoration(labelText: 'Author name'),
-                onChanged: (v) => s.author = v),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
-            child: TextFormField(
-                initialValue: s.note,
-                decoration: const InputDecoration(labelText: 'Note'),
-                onChanged: (v) => s.note = v),
-          ),
-        ]),
-        _h('Stamp design'),
-        _card([
-          _dd<int>(
-              'Stamp template',
-              s.stampTemplate,
-              {
-                0: 'Classic',
-                1: 'Compact',
-                2: 'Pro',
-                3: 'Minimal',
-                4: 'Advance',
-                5: 'DateTime',
-                6: 'Scan Location',
-                7: 'Classic Plus',
-                8: 'Reporting',
-                9: 'Navigation Compass'
-              },
-              (v) => s.stampTemplate = v),
-          _dd<int>(
-              'Stamp position',
-              s.stampPosition,
-              {
-                0: 'Bottom-left',
-                1: 'Bottom-right',
-                2: 'Top-left',
-                3: 'Top-right'
-              },
-              (v) => s.stampPosition = v),
-          _dd<int>(
-              'Stamp orientation',
-              s.stampOrientation,
-              {0: 'Auto', 1: 'Portrait', 2: 'Landscape'},
-              (v) => s.stampOrientation = v),
-          ListTile(
-            leading: s.companyLogoPath.isNotEmpty &&
-                    File(s.companyLogoPath).existsSync()
-                ? Image.file(File(s.companyLogoPath),
-                    width: 40, height: 40, fit: BoxFit.contain)
-                : const Icon(Icons.business_outlined),
-            title: const Text('Company logo'),
-            subtitle: Text(s.companyLogoPath.isEmpty
-                ? 'Shown on the stamp instead of the app logo'
-                : 'Custom logo is used on the stamp'),
-            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-              if (s.companyLogoPath.isNotEmpty)
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints:
-                      const BoxConstraints(minWidth: 38, minHeight: 38),
-                  icon: const Icon(Icons.delete_outline),
-                  tooltip: 'Remove company logo',
-                  onPressed: () => setState(() => s.companyLogoPath = ''),
-                ),
-              FilledButton(
-                style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    visualDensity: VisualDensity.compact),
-                onPressed: () async {
-                  final path = await DeviceService.pickImage();
-                  if (path != null && mounted) {
-                    setState(() => s.companyLogoPath = path);
-                  }
-                },
-                child: Text(s.companyLogoPath.isEmpty ? 'Upload' : 'Change'),
-              ),
+        ),
+        padding: const EdgeInsets.all(12),
+      ),
+      h('Stamp editor'),
+      actionRow(Icons.design_services_outlined, 'Customize stamp',
+          subtitle: 'Live preview, templates, colors, every info field, order',
+          onTap: () async {
+        await Navigator.push(context,
+            MaterialPageRoute(builder: (_) => const StampEditorScreen()));
+        if (mounted) setState(() {});
+      }),
+      h('Stamp fields'),
+      sw('Mini map', s.showMap, (v) => s.showMap = v),
+      sw('Location data', s.showLocation, (v) {
+        s.showLocation = v;
+        s.showAddress = s.showCoords = v;
+        s.showAltitude = s.showAccuracy = s.showPlusCode = v;
+      }),
+      sw('Compass', s.showCompass, (v) => s.showCompass = v),
+      sw('Weather', s.showWeather, (v) => s.showWeather = v),
+      sw('Sensor data', s.showSensor, (v) => s.showSensor = v),
+      sw('Logo', s.showLogo, (v) => s.showLogo = v),
+      sw('QR code (Google Maps link)', s.showQr, (v) => s.showQr = v),
+      sw('Author', s.showAuthor, (v) => s.showAuthor = v),
+      sw('Note', s.showNote, (v) => s.showNote = v),
+      h('Author & note'),
+      field('Author name', s.author, (v) => s.author = v),
+      field('Note', s.note, (v) => s.note = v),
+      h('Stamp design'),
+      dd<int>(
+          'Stamp template',
+          s.stampTemplate,
+          {
+            0: 'Classic',
+            1: 'Compact',
+            2: 'Pro',
+            3: 'Minimal',
+            4: 'Advance',
+            5: 'DateTime',
+            6: 'Scan Location',
+            7: 'Classic Plus',
+            8: 'Reporting',
+            9: 'Navigation Compass'
+          },
+          (v) => s.stampTemplate = v),
+      dd<int>(
+          'Stamp position',
+          s.stampPosition,
+          {0: 'Bottom-left', 1: 'Bottom-right', 2: 'Top-left', 3: 'Top-right'},
+          (v) => s.stampPosition = v),
+      dd<int>(
+          'Stamp orientation',
+          s.stampOrientation,
+          {0: 'Auto', 1: 'Portrait', 2: 'Landscape'},
+          (v) => s.stampOrientation = v),
+      glass(
+        Row(children: [
+          if (s.companyLogoPath.isNotEmpty &&
+              File(s.companyLogoPath).existsSync())
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Image.file(File(s.companyLogoPath),
+                  width: 40, height: 40, fit: BoxFit.contain),
+            )
+          else
+            const Icon(Icons.business_outlined, color: _cyan, size: 24),
+          const SizedBox(width: 14),
+          Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('Company logo',
+                  style: TextStyle(color: Colors.white, fontSize: 16)),
+              Text(
+                  s.companyLogoPath.isEmpty
+                      ? 'Shown on the stamp instead of the app logo'
+                      : 'Custom logo is used on the stamp',
+                  style: const TextStyle(color: _muted, fontSize: 13)),
             ]),
           ),
-          ListTile(title: Text('Font size  ${s.fontSize.toStringAsFixed(1)}x')),
-          Slider(
-              value: s.fontSize.clamp(0.6, 1.6),
-              min: 0.6,
-              max: 1.6,
-              onChanged: (v) => setState(() => s.fontSize = v)),
-          ListTile(
-              title: Text('Background opacity  ${(s.opacity * 100).round()}%')),
-          Slider(
-              value: s.opacity.clamp(0.1, 1.0),
-              min: 0.1,
-              max: 1,
-              onChanged: (v) => setState(() => s.opacity = v)),
-        ]),
-        _h('GPS'),
-        _card([
-          _dd<int>('Location accuracy', s.gpsAccuracy,
-              {0: 'Best', 1: 'High', 2: 'Balanced'}, (v) => s.gpsAccuracy = v),
-          _dd<int>(
-              'Update interval',
-              s.gpsInterval,
-              {1: '1 s', 2: '2 s', 5: '5 s', 10: '10 s'},
-              (v) => s.gpsInterval = v),
-          _dd<int>('Coordinate format', s.coordFormat, {0: 'Decimal', 1: 'DMS'},
-              (v) => s.coordFormat = v),
-        ]),
-        _h('About'),
-        _card([
-          const ListTile(
-            leading: Icon(Icons.info_outline),
-            title: Text('GPS Camera Pro'),
-            subtitle: Text(
-                'Free GPS stamp camera — No Ads. Photos and data stay on your device.'),
-          ),
-          ListTile(
-            leading: const Icon(Icons.share_outlined),
-            title: const Text('Share App'),
-            onTap: () => Share.share(
-                'GPS Camera Pro — free GPS stamp camera for Android, No Ads.\nDownload: $_releaseUrl'),
-          ),
-          ListTile(
-            leading: const Icon(Icons.privacy_tip_outlined),
-            title: const Text('Privacy Policy'),
-            onTap: _privacyDialog,
-          ),
-          const ListTile(
-            leading: Icon(Icons.verified_outlined),
-            title: Text('App Version'),
-            trailing: Text(appVersion),
-          ),
-        ]),
-        _h('Developer'),
-        _card([
-          ListTile(
-            leading: ClipOval(
-              child: Image.asset('assets/logos/developer.png',
-                  width: 44, height: 44, fit: BoxFit.cover),
+          if (s.companyLogoPath.isNotEmpty)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.delete_outline, color: Color(0xFFF87171)),
+              tooltip: 'Remove company logo',
+              onPressed: () => setState(() => s.companyLogoPath = ''),
             ),
-            title: const Text('Md Tayhid Hasan'),
-            subtitle: const Text('@tayhidofficial'),
-          ),
-          _social('', 'GitHub', 'github.com/tayhidofficial', _githubUrl,
-              Colors.black87,
-              asset: 'assets/logos/github.png'),
-          _social('in', 'LinkedIn', 'linkedin.com/in/tayhidofficial',
-              _linkedinUrl, const Color(0xFF0A66C2)),
-          _social('iD', 'ORCID', 'orcid.org/0009-0000-3300-8736', orcidUrl,
-              const Color(0xFFA6CE39)),
-          ListTile(
-            leading: const CircleAvatar(
-              backgroundColor: Color(0xFF0B5FA5),
-              child: Icon(Icons.language, color: Colors.white, size: 20),
-            ),
-            title: const Text('Website'),
-            subtitle: const Text('tayhidofficial.github.io',
-                maxLines: 1, overflow: TextOverflow.ellipsis),
-            trailing: const Icon(Icons.open_in_new, size: 18),
-            onTap: () => _open(websiteUrl),
+          FilledButton(
+            style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                visualDensity: VisualDensity.compact),
+            onPressed: () async {
+              final path = await DeviceService.pickImage();
+              if (path != null && mounted) {
+                setState(() => s.companyLogoPath = path);
+              }
+            },
+            child: Text(s.companyLogoPath.isEmpty ? 'Upload' : 'Change'),
           ),
         ]),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      ),
+      _slider('Font size', '${s.fontSize.toStringAsFixed(1)}x', s.fontSize, 0.6,
+          1.6, (v) => s.fontSize = v),
+      _slider('Background opacity', '${(s.opacity * 100).round()}%', s.opacity,
+          0.1, 1.0, (v) => s.opacity = v),
+    ]);
+  }
+}
+
+class _MapSettingsPage extends StatefulWidget {
+  const _MapSettingsPage();
+  @override
+  State<_MapSettingsPage> createState() => _MapSettingsPageState();
+}
+
+class _MapSettingsPageState extends State<_MapSettingsPage> with _SettingsUi {
+  @override
+  Widget build(BuildContext context) {
+    final s = settings;
+    return shell('Map & API', [
+      h('Map'),
+      dd<int>('Map type', s.mapType, {0: 'Street', 1: 'Satellite'},
+          (v) => s.mapType = v),
+      dd<int>(
+          'Map provider',
+          s.mapProvider,
+          {
+            0: 'OpenStreetMap (free)',
+            1: 'Carto Voyager (free key)',
+            2: 'Google Maps (own API key)'
+          },
+          (v) => s.mapProvider = v),
+      if (s.mapProvider == 1)
+        glass(const _ApiKeySetup(key: ValueKey('carto'), provider: 1),
+            padding: EdgeInsets.zero),
+      if (s.mapProvider == 2)
+        glass(const _ApiKeySetup(key: ValueKey('google'), provider: 2),
+            padding: EdgeInsets.zero),
+      h('Offline maps'),
+      glass(const _OfflineMaps(), padding: EdgeInsets.zero),
+    ]);
+  }
+}
+
+class _GpsSettingsPage extends StatefulWidget {
+  const _GpsSettingsPage();
+  @override
+  State<_GpsSettingsPage> createState() => _GpsSettingsPageState();
+}
+
+class _GpsSettingsPageState extends State<_GpsSettingsPage> with _SettingsUi {
+  @override
+  Widget build(BuildContext context) {
+    final s = settings;
+    return shell('GPS', [
+      h('GPS'),
+      dd<int>('Location accuracy', s.gpsAccuracy,
+          {0: 'Best', 1: 'High', 2: 'Balanced'}, (v) => s.gpsAccuracy = v),
+      dd<int>('Update interval', s.gpsInterval,
+          {1: '1 s', 2: '2 s', 5: '5 s', 10: '10 s'}, (v) => s.gpsInterval = v),
+      dd<int>('Coordinate format', s.coordFormat, {0: 'Decimal', 1: 'DMS'},
+          (v) => s.coordFormat = v),
+      h('Address'),
+      dd<int>('Address mode', s.addressMode,
+          {0: 'Auto detect (GPS)', 1: 'Manual'}, (v) => s.addressMode = v),
+      if (s.addressMode == 1)
+        field('Manual address', s.manualAddress, (v) => s.manualAddress = v,
+            hint: 'e.g. House 12, Road 5, Dhaka'),
+    ]);
+  }
+}
+
+class _AboutSettingsPage extends StatefulWidget {
+  const _AboutSettingsPage();
+  @override
+  State<_AboutSettingsPage> createState() => _AboutSettingsPageState();
+}
+
+class _AboutSettingsPageState extends State<_AboutSettingsPage>
+    with _SettingsUi {
+  /// Logo tile: logo in a circle, label under it, no URL text shown.
+  Widget _logoTile(String label, Widget circle, String url) => Expanded(
+        child: glass(
+          Column(children: [
+            circle,
+            const SizedBox(height: 8),
+            Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: 12.5)),
+          ]),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 14),
+          onTap: () => openLink(url),
+        ),
+      );
+
+  Widget _circle(Color color, Widget child, {bool border = false}) => Container(
+        width: 54,
+        height: 54,
+        decoration: BoxDecoration(
+          color: color,
+          shape: BoxShape.circle,
+          border: border ? Border.all(color: _glassBorder) : null,
+        ),
+        alignment: Alignment.center,
+        child: child,
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return shell('About & Developer', [
+      h('About'),
+      actionRow(Icons.info_outline, 'GPS Camera Pro',
+          subtitle:
+              'Free GPS stamp camera — No Ads. Photos and data stay on your device.',
+          trailing: 'v$appVersion'),
+      actionRow(Icons.share_outlined, 'Share App',
+          onTap: () => Share.share(
+              'GPS Camera Pro — free GPS stamp camera for Android, No Ads.\nDownload: $_releaseUrl')),
+      actionRow(Icons.privacy_tip_outlined, 'Privacy Policy',
+          onTap: privacyDialog),
+      actionRow(Icons.verified_outlined, 'App Version', trailing: appVersion),
+      h('Developer'),
+      glass(
+        Row(children: [
+          Image.asset('assets/logos/developer.png',
+              width: 76, height: 76, fit: BoxFit.contain),
+          const SizedBox(width: 14),
+          const Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('Md Tayhid Hasan',
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 19,
+                      fontWeight: FontWeight.bold)),
+              SizedBox(height: 3),
+              Text('@tayhidofficial',
+                  style: TextStyle(color: _cyan, fontSize: 14.5)),
+            ]),
+          ),
+        ]),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      ),
+      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        _logoTile(
+            'GitHub',
+            _circle(
+                const Color(0xFF1B2836),
+                Padding(
+                  padding: const EdgeInsets.all(11),
+                  child: Image.asset('assets/logos/github.png',
+                      fit: BoxFit.contain),
+                ),
+                border: true),
+            _githubUrl),
+        const SizedBox(width: 10),
+        _logoTile(
+            'LinkedIn',
+            _circle(
+                const Color(0xFF0A66C2),
+                const Text('in',
+                    style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 21,
+                        fontWeight: FontWeight.bold))),
+            _linkedinUrl),
+        const SizedBox(width: 10),
+        _logoTile(
+            'ORCID',
+            _circle(
+                const Color(0xFFA6CE39),
+                const Text('iD',
+                    style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 19,
+                        fontWeight: FontWeight.bold))),
+            orcidUrl),
+        const SizedBox(width: 10),
+        _logoTile(
+            'Portfolio',
+            _circle(const Color(0xFF0B5FA5),
+                const Icon(Icons.language, color: Colors.white, size: 26)),
+            websiteUrl),
       ]),
-    );
+    ]);
   }
 }
 
@@ -524,7 +897,13 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
           DateTime.now().millisecondsSinceEpoch);
       await settings.save();
     }
-    if (mounted) setState(() => _checking = false);
+    if (mounted) {
+      setState(() => _checking = false);
+      if (!result.ok) {
+        _showTopMessage(context, '$_name not connected — ${result.message}',
+            error: true);
+      }
+    }
   }
 
   Future<void> _remove() async {
@@ -537,7 +916,7 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(c, false),
-              child: const Text('Cancel')),
+              child: const Text('Cancel', style: TextStyle(color: _muted))),
           FilledButton(
               onPressed: () => Navigator.pop(c, true),
               child: const Text('Remove')),
@@ -558,8 +937,7 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
           await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
     } catch (_) {}
     if (!ok && mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Could not open link')));
+      _showTopMessage(context, 'Could not open link', error: true);
     }
   }
 
@@ -590,35 +968,35 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
     final String text;
     Widget? leading;
     if (_checking) {
-      color = Colors.blue;
+      color = _cyan;
       text = 'Checking connection…';
       leading = const SizedBox(
           width: 16,
           height: 16,
-          child: CircularProgressIndicator(strokeWidth: 2));
+          child: CircularProgressIndicator(strokeWidth: 2, color: _cyan));
     } else if (_dirty) {
-      color = Colors.amber.shade700;
+      color = const Color(0xFFFBBF24);
       text = '● Unsaved changes — tap Save to apply and test.';
     } else if (_savedKey.trim().isEmpty) {
-      color = Colors.grey;
+      color = _muted;
       text = '○ Not set — OpenStreetMap (free) will be used.';
     } else if (_status == 1) {
-      color = Colors.green.shade700;
+      color = const Color(0xFF4ADE80);
       text = '● Connected${_when(_statusAt)}';
     } else if (_status == 2) {
-      color = Colors.red.shade700;
+      color = const Color(0xFFF87171);
       text =
           '● Not connected${_statusMsg.isEmpty ? '' : ' — $_statusMsg'}${_when(_statusAt)}';
     } else {
-      color = Colors.blueGrey;
+      color = _value;
       text = '● Saved, not tested yet — tap Test connection.';
     }
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(12),
+        color: color.withValues(alpha: 0.13),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(color: color.withValues(alpha: 0.45)),
       ),
       child: Row(children: [
@@ -634,7 +1012,7 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
   Widget build(BuildContext context) {
     final hasSaved = _savedKey.trim().isNotEmpty;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         TextField(
           controller: _controller,
@@ -642,6 +1020,7 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
           enabled: !_checking,
           autocorrect: false,
           enableSuggestions: false,
+          style: const TextStyle(color: Colors.white),
           textInputAction: TextInputAction.done,
           onChanged: (_) => setState(() {}),
           onSubmitted: (_) {
@@ -656,7 +1035,8 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
                 ? 'Free by email, no card. Stored on this device only.'
                 : 'Uses your own Google billing. Stored on this device only.',
             suffixIcon: IconButton(
-              icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off),
+              icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off,
+                  color: _muted),
               tooltip: _obscure ? 'Show key' : 'Hide key',
               onPressed: () => setState(() => _obscure = !_obscure),
             ),
@@ -681,7 +1061,8 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
               onPressed: _checking ? null : _remove,
               icon: const Icon(Icons.delete_outline, size: 18),
               label: const Text('Remove'),
-              style: TextButton.styleFrom(foregroundColor: Colors.red),
+              style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFFF87171)),
             ),
         ]),
         const SizedBox(height: 4),
@@ -692,16 +1073,15 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
-              const Icon(Icons.open_in_new, size: 16),
+              const Icon(Icons.open_in_new, size: 16, color: _cyan),
               const SizedBox(width: 6),
               Flexible(
                 child: Text(
                   _isCarto
-                      ? 'Get a free Carto key — carto.com/basemaps/apikey'
+                      ? 'Get a free Carto key'
                       : 'Get a Google key — enable Maps Static API + billing',
-                  style: TextStyle(
-                      color: Theme.of(context).colorScheme.primary,
-                      decoration: TextDecoration.underline),
+                  style: const TextStyle(
+                      color: _cyan, decoration: TextDecoration.underline),
                 ),
               ),
             ]),
@@ -712,7 +1092,7 @@ class _ApiKeySetupState extends State<_ApiKeySetup> {
   }
 }
 
-/// Settings → Offline maps: pre-download street/satellite tiles around
+/// Map & API → Offline maps: pre-download street/satellite tiles around
 /// the current GPS position so stamp mini-maps work with no internet.
 /// Bulk download covers the free OpenStreetMap/Esri layers only;
 /// Carto/Google tiles are auto-cached as they are used (their terms do
@@ -739,7 +1119,7 @@ class _OfflineMapsState extends State<_OfflineMaps> {
 
   @override
   void dispose() {
-    _cancelled = true; // stop downloading when leaving Settings
+    _cancelled = true; // stop downloading when leaving this page
     super.dispose();
   }
 
@@ -749,16 +1129,15 @@ class _OfflineMapsState extends State<_OfflineMaps> {
     if (mounted) setState(() => _stats = st);
   }
 
-  void _msg(String m) {
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
-    }
+  void _msg(String m, {bool error = false}) {
+    if (mounted) _showTopMessage(context, m, error: error);
   }
 
   Future<Position?> _position() async {
     try {
       if (!await Geolocator.isLocationServiceEnabled()) {
-        _msg('Turn on GPS/location to download maps for this area');
+        _msg('Turn on GPS/location to download maps for this area',
+            error: true);
         return null;
       }
       var perm = await Geolocator.checkPermission();
@@ -767,7 +1146,8 @@ class _OfflineMapsState extends State<_OfflineMaps> {
       }
       if (perm == LocationPermission.denied ||
           perm == LocationPermission.deniedForever) {
-        _msg('Location permission is needed to download maps for this area');
+        _msg('Location permission is needed to download maps for this area',
+            error: true);
         return null;
       }
       return await Geolocator.getCurrentPosition(
@@ -778,7 +1158,7 @@ class _OfflineMapsState extends State<_OfflineMaps> {
                   await Geolocator.getLastKnownPosition() ??
                   (throw Exception('no fix')));
     } catch (_) {
-      _msg('Could not get your GPS position — try again outdoors');
+      _msg('Could not get your GPS position — try again outdoors', error: true);
       return null;
     }
   }
@@ -813,7 +1193,7 @@ class _OfflineMapsState extends State<_OfflineMaps> {
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(c, false),
-              child: const Text('Cancel')),
+              child: const Text('Cancel', style: TextStyle(color: _muted))),
           FilledButton(
               onPressed: () => Navigator.pop(c, true),
               child: const Text('Download')),
@@ -846,13 +1226,15 @@ class _OfflineMapsState extends State<_OfflineMaps> {
     if (!mounted) return;
     setState(() => _busy = false);
     await _loadStats();
-    _msg(cancelled
-        ? 'Download cancelled — $downloaded tiles saved'
-        : failed > 0
-            ? 'Saved $downloaded tiles ($skipped already saved, '
-                '$failed failed — check internet and retry)'
-            : 'Offline maps ready — $downloaded tiles saved'
-                '${skipped > 0 ? ', $skipped already saved' : ''}');
+    _msg(
+        cancelled
+            ? 'Download cancelled — $downloaded tiles saved'
+            : failed > 0
+                ? 'Saved $downloaded tiles ($skipped already saved, '
+                    '$failed failed — check internet and retry)'
+                : 'Offline maps ready — $downloaded tiles saved'
+                    '${skipped > 0 ? ', $skipped already saved' : ''}',
+        error: failed > 0 && !cancelled);
   }
 
   Future<void> _clear() async {
@@ -867,10 +1249,12 @@ class _OfflineMapsState extends State<_OfflineMaps> {
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(c, false),
-              child: const Text('Cancel')),
+              child: const Text('Cancel', style: TextStyle(color: _muted))),
           FilledButton(
               onPressed: () => Navigator.pop(c, true),
-              style: FilledButton.styleFrom(backgroundColor: Colors.red),
+              style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFFF87171),
+                  foregroundColor: const Color(0xFF2B0606)),
               child: const Text('Clear')),
         ],
       ),
@@ -885,33 +1269,42 @@ class _OfflineMapsState extends State<_OfflineMaps> {
   Widget build(BuildContext context) {
     final st = _stats;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text('Download maps for this area so the stamp mini-map works '
-            'with no internet. Tiles you use are also saved automatically.'),
+        const Text(
+            'Download maps for this area so the stamp mini-map works '
+            'with no internet. Tiles you use are also saved automatically.',
+            style: TextStyle(color: Colors.white, fontSize: 15)),
         const SizedBox(height: 12),
         Wrap(spacing: 8, children: [
           for (final r in [2.0, 5.0, 10.0])
             ChoiceChip(
               label: Text('${r.toStringAsFixed(0)} km'),
               selected: _radiusKm == r,
+              checkmarkColor: const Color(0xFF06222B),
               onSelected: _busy ? null : (_) => setState(() => _radiusKm = r),
             ),
         ]),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Street + satellite'),
+          title: const Text('Street + satellite',
+              style: TextStyle(color: Colors.white)),
           subtitle: const Text(
               'Off = only the current map type. Area download uses the '
               'free OpenStreetMap/Esri maps; Carto/Google tiles are '
-              'saved automatically as you use them.'),
+              'saved automatically as you use them.',
+              style: TextStyle(color: _muted)),
           value: _both,
           onChanged: _busy ? null : (v) => setState(() => _both = v),
         ),
         if (_busy && _total > 0) ...[
-          LinearProgressIndicator(value: _total == 0 ? null : _done / _total),
+          LinearProgressIndicator(
+              value: _total == 0 ? null : _done / _total,
+              color: _cyan,
+              backgroundColor: const Color(0x33FFFFFF)),
           const SizedBox(height: 6),
-          Text('Downloading $_done / $_total tiles…'),
+          Text('Downloading $_done / $_total tiles…',
+              style: const TextStyle(color: _muted)),
           const SizedBox(height: 6),
         ],
         Wrap(spacing: 8, runSpacing: 8, children: [
@@ -931,7 +1324,8 @@ class _OfflineMapsState extends State<_OfflineMaps> {
               onPressed: _clear,
               icon: const Icon(Icons.delete_outline, size: 18),
               label: const Text('Clear offline maps'),
-              style: TextButton.styleFrom(foregroundColor: Colors.red),
+              style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFFF87171)),
             ),
         ]),
         const SizedBox(height: 8),
@@ -942,7 +1336,7 @@ class _OfflineMapsState extends State<_OfflineMaps> {
                   ? 'No offline maps saved yet.'
                   : 'Saved on this phone: ${st.$1} tiles · '
                       '${OfflineMapService.formatBytes(st.$2)}',
-          style: Theme.of(context).textTheme.bodySmall,
+          style: const TextStyle(color: _muted, fontSize: 13),
         ),
       ]),
     );
