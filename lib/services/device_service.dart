@@ -38,18 +38,33 @@ class DeviceService {
 
   /// Opens [path] in the phone's default gallery/viewer app.
   /// Returns false if it could not be opened (caller falls back in-app).
+  /// Guarded by a timeout so a hung native call can never leave the
+  /// caller (and its button) dead.
   static Future<bool> openInGallery(String path) async {
+    if (path.trim().isEmpty) return false;
     final lower = path.toLowerCase();
-    final mime = lower.endsWith('.mp4')
+    final mime = lower.endsWith('.mp4') || lower.endsWith('.m4v')
         ? 'video/mp4'
-        : lower.endsWith('.png')
-            ? 'image/png'
-            : lower.endsWith('.webp')
-                ? 'image/webp'
-                : 'image/jpeg';
+        : lower.endsWith('.mov')
+            ? 'video/quicktime'
+            : lower.endsWith('.mkv')
+                ? 'video/x-matroska'
+                : lower.endsWith('.webm')
+                    ? 'video/webm'
+                    : lower.endsWith('.png')
+                        ? 'image/png'
+                        : lower.endsWith('.webp')
+                            ? 'image/webp'
+                            : lower.endsWith('.heic') || lower.endsWith('.heif')
+                                ? 'image/heic'
+                                : lower.endsWith('.gif')
+                                    ? 'image/gif'
+                                    : 'image/jpeg';
     try {
-      final ok = await _ch
-          .invokeMethod<bool>('openInGallery', {'path': path, 'mime': mime});
+      final ok = await _ch.invokeMethod<bool>('openInGallery', {
+        'path': path,
+        'mime': mime
+      }).timeout(const Duration(seconds: 5), onTimeout: () => false);
       return ok ?? false;
     } catch (_) {
       return false;

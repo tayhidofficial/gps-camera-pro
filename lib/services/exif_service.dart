@@ -61,7 +61,7 @@ class ExifService {
 
     final ifd0 = <_Entry>[
       _Entry.ascii(0x010E, desc), // ImageDescription
-      _Entry.ascii(0x0131, 'GPS Camera Pro 2.0.0'), // Software
+      _Entry.ascii(0x0131, 'GPS Camera Pro 2.0.1'), // Software
       _Entry.ascii(0x0132, _dt(d.capturedAt)), // DateTime
       if (d.author.isNotEmpty) _Entry.ascii(0x013B, _ascii(d.author)), // Artist
       _Entry.long(0x8769, 0), // ExifIFD pointer (patched below)

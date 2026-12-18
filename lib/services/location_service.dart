@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
 import 'package:geocoding/geocoding.dart';
@@ -8,6 +9,47 @@ import '../models/models.dart';
 import 'settings.dart';
 
 class LocationService {
+  // ---- Last known fix, shared across screens ----
+  // The splash screen obtains the first fix during the welcome and
+  // remembers it here, so the camera can seed its stamp/preview from
+  // it immediately instead of showing "Getting GPS fix…" again while
+  // its own position stream warms up.
+  static Position? _lastPosition;
+  static DateTime? _lastPositionAt;
+
+  /// Most recent remembered position, or null if none yet this session.
+  static Position? get cachedPosition => _lastPosition;
+
+  /// When [cachedPosition] was fixed (the position's own timestamp),
+  /// so callers can judge how stale the seed is.
+  static DateTime? get cachedPositionAt => _lastPositionAt;
+
+  /// Remember [p] as the latest fix. Older fixes never overwrite a
+  /// newer one (e.g. a stale last-known position arriving late).
+  static void rememberPosition(Position p) {
+    final prev = _lastPosition;
+    if (prev != null && p.timestamp.isBefore(prev.timestamp)) return;
+    _lastPosition = p;
+    _lastPositionAt = p.timestamp;
+  }
+
+  /// Fire-and-forget warm-up for a fresh fix: remembers the position
+  /// and prefetches address, weather and sea-level elevation into
+  /// their caches, so the camera's first stamp needs no network wait.
+  /// Never throws and never blocks; offline simply leaves the caches
+  /// empty and the camera retries on its normal schedule.
+  static void prefetch(Position p) {
+    rememberPosition(p);
+    if (cachedAddressInfoFor(p.latitude, p.longitude) == null) {
+      unawaited(addressInfo(p.latitude, p.longitude));
+    }
+    if (cachedWeatherFor(p.latitude, p.longitude) == null) {
+      unawaited(weather(p.latitude, p.longitude));
+    }
+    // elevation() is already cache-first, so this is free when warm.
+    unawaited(elevation(p.latitude, p.longitude));
+  }
+
   /// Settings for the real-time position stream (accuracy + update interval from Settings)
   static LocationSettings settingsFor(Settings s) {
     final acc = [
@@ -65,6 +107,37 @@ class LocationService {
       ..applyWeather(wx);
   }
 
+  // Last successful reverse geocode, so a prefetch during the splash
+  // can seed the camera. Keyed implicitly by where/when it was fetched.
+  static (String, String, String)? _lastAddressInfo;
+  static double? _lastAddressLat, _lastAddressLon;
+  static DateTime? _lastAddressAt;
+
+  static void _rememberAddress(
+      double lat, double lon, (String, String, String) info) {
+    if (info.$1.isEmpty) return; // only successes are cached
+    _lastAddressInfo = info;
+    _lastAddressLat = lat;
+    _lastAddressLon = lon;
+    _lastAddressAt = DateTime.now();
+  }
+
+  /// Cached address info for a point within ~50 m of where it was
+  /// fetched and less than 2 minutes old; null otherwise. Lets the
+  /// camera seed its address/country from the splash prefetch.
+  static (String, String, String)? cachedAddressInfoFor(
+      double lat, double lon) {
+    final info = _lastAddressInfo, at = _lastAddressAt;
+    if (info == null || at == null) return null;
+    if (DateTime.now().difference(at).inSeconds > 120) return null;
+    if (Geolocator.distanceBetween(
+            _lastAddressLat!, _lastAddressLon!, lat, lon) >
+        50) {
+      return null;
+    }
+    return info;
+  }
+
   /// Reverse geocode in English (Nominatim), with the platform geocoder as
   /// fallback. Returns (address, country, ISO country code).
   static Future<(String, String, String)> addressInfo(
@@ -80,7 +153,7 @@ class LocationService {
       });
       final r = await http.get(u, headers: {
         'User-Agent':
-            'GPSCameraPro/2.0.0 (github.com/tayhidofficial/gps-camera-pro)'
+            'GPSCameraPro/2.0.1 (github.com/tayhidofficial/gps-camera-pro)'
       }).timeout(const Duration(seconds: 5));
       if (r.statusCode == 200) {
         final j = jsonDecode(r.body) as Map<String, dynamic>;
@@ -103,7 +176,11 @@ class LocationService {
           part('postcode'),
           country,
         ].where((e) => e.isNotEmpty).toSet().toList();
-        if (parts.isNotEmpty) return (parts.join(', '), country, code);
+        if (parts.isNotEmpty) {
+          final info = (parts.join(', '), country, code);
+          _rememberAddress(lat, lon, info);
+          return info;
+        }
       }
     } catch (_) {}
     try {
@@ -117,7 +194,10 @@ class LocationService {
         p.postalCode,
         p.country
       ].where((e) => e != null && e.isNotEmpty).toSet().join(', ');
-      return (addr, p.country ?? '', (p.isoCountryCode ?? '').toUpperCase());
+      final info =
+          (addr, p.country ?? '', (p.isoCountryCode ?? '').toUpperCase());
+      _rememberAddress(lat, lon, info);
+      return info;
     } catch (_) {
       return ('', '', '');
     }
@@ -189,6 +269,26 @@ class LocationService {
     }
   }
 
+  // Last successful weather fetch (splash prefetch seeds the camera).
+  static Wx? _lastWeather;
+  static double? _lastWeatherLat, _lastWeatherLon;
+  static DateTime? _lastWeatherAt;
+
+  /// Cached weather for a point within ~2 km of where it was fetched
+  /// and less than 10 minutes old (matching the camera's refresh
+  /// cadence); null otherwise.
+  static Wx? cachedWeatherFor(double lat, double lon) {
+    final wx = _lastWeather, at = _lastWeatherAt;
+    if (wx == null || at == null) return null;
+    if (DateTime.now().difference(at).inMinutes >= 10) return null;
+    if (Geolocator.distanceBetween(
+            _lastWeatherLat!, _lastWeatherLon!, lat, lon) >
+        2000) {
+      return null;
+    }
+    return wx;
+  }
+
   static Future<Wx?> weather(double lat, double lon) async {
     try {
       final u = Uri.parse(
@@ -198,13 +298,18 @@ class LocationService {
       if (r.statusCode != 200) return null;
       final c = jsonDecode(r.body)['current'];
       if (c is! Map) return null;
-      return (
+      final wx = (
         (c['temperature_2m'] as num).toDouble(),
         (c['relative_humidity_2m'] as num).toDouble(),
         (c['surface_pressure'] as num).toDouble(),
         (c['wind_speed_10m'] as num).toDouble(),
         (c['wind_direction_10m'] as num).toDouble(),
       );
+      _lastWeather = wx; // only successes are cached
+      _lastWeatherLat = lat;
+      _lastWeatherLon = lon;
+      _lastWeatherAt = DateTime.now();
+      return wx;
     } catch (_) {
       return null;
     }

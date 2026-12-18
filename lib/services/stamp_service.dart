@@ -16,6 +16,13 @@ import 'settings.dart';
 
 class StampService {
   static final _tileCache = <String, (ui.Image, double, double)?>{};
+  // In-flight tile fetches, so a prefetch and a capture-time render for
+  // the same spot share one network request instead of racing two.
+  static final _tileInFlight = <String, Future<(ui.Image, double, double)?>>{};
+  // Decoded logo, cached across shots (key includes the file mtime for
+  // a user-picked company logo, so replacing the file still updates).
+  static String? _logoCacheKey;
+  static ui.Image? _logoCacheImage;
 
   /// Center-crop rectangle for the chosen aspect ratio setting.
   /// 0 = 1:1, 1 = 4:3, 2 = 16:9, 3 = Full (no crop). Portrait photos use
@@ -40,8 +47,10 @@ class StampService {
   /// Runs after capture (background), never blocks the shutter.
   static Future<File> render(
       String src, StampData d, Settings s, String outPath) async {
+    // 1920 wide is plenty for a stamped share photo and decodes /
+    // encodes noticeably faster than 2048; Max quality keeps 2048.
     final codec = await ui.instantiateImageCodec(await File(src).readAsBytes(),
-        targetWidth: 2048);
+        targetWidth: s.quality.clamp(0, 2) == 2 ? 2048 : 1920);
     final img = (await codec.getNextFrame()).image;
     final srcRect =
         _cropRect(img.width.toDouble(), img.height.toDouble(), s.aspectRatio);
@@ -54,7 +63,12 @@ class StampService {
     // tallest template (9) with every line wrapped to its cap.
     var k =
         (landscape ? w : max(w, h * 0.75)) / 1080 * s.fontSize.clamp(0.6, 1.6);
-    k = min(k, min(w / 700, h / 640));
+    // Competitor-compact stamp: everything sized in k (fonts, map,
+    // chips, QR, dial, paddings) renders ~35% smaller relative to the
+    // photo than v2.0.0, across all 10 templates. The panel itself
+    // stays inset from the edges (see margin / panelW below), so the
+    // text column is wider relative to the font and values fit whole.
+    k = min(k, min(w / 700, h / 640)) * 0.65;
     final pad = 22 * k, gap = 16 * k;
     // Template sizing: 0 Classic, 1 Compact (smaller), 2 Pro (full),
     // 3 Minimal (few rows, no chips).
@@ -79,17 +93,31 @@ class StampService {
     final fontSize = (tpl == 1 ? 22 : 26) * k,
         lineH = fontSize * 1.42,
         iconS = fontSize * 1.05;
-    final margin = 18 * k;
+    // Inset like the competitor (~3% of photo width each side), not
+    // scaled down with k, so panels never run edge-to-edge.
+    final margin = w * 0.032;
 
-    final tile = s.showMap ? await _tile(d.lat, d.lon, s) : null;
-    final logo = s.showLogo ? await _loadLogo(s) : null;
+    // Tile and logo in parallel. The tile gets a hard 2.5 s deadline
+    // at render time: disk cache answers instantly, a slow network
+    // falls back to no-map instead of holding up the stamped photo
+    // (the fetch itself keeps running and warms the cache for the
+    // next shot). Never fails the render.
+    final fetched = await Future.wait<Object?>([
+      s.showMap
+          ? _tile(d.lat, d.lon, s).timeout(const Duration(milliseconds: 2500),
+              onTimeout: () => null)
+          : Future<Object?>.value(null),
+      s.showLogo ? _loadLogo(s) : Future<Object?>.value(null),
+    ]);
+    final tile = fetched[0] as (ui.Image, double, double)?;
+    final logo = fetched[1] as ui.Image?;
 
     // Right-side icon chips: weather, compass heading, altitude.
     final chips = <(IconData, String, String)>[
       if (tpl == 2 && s.showAccuracy)
         (Icons.gps_fixed, '±${d.acc.round()} m', 'Accuracy'),
       if (s.showWeather && d.temp != null)
-        (Icons.thermostat, '${d.temp!.round()}°C', 'Weather'),
+        (Icons.thermostat, '${d.temp!.toStringAsFixed(1)}°C', 'Weather'),
       if (s.showCompass)
         (
           Icons.explore,
@@ -114,7 +142,7 @@ class StampService {
     final rows = d.rows(s);
     // Stamp position: 0 bottom-left, 1 bottom-right, 2 top-left, 3 top-right.
     // Panel never crosses the opposite margin on narrow photos.
-    final panelW = min(w * 0.88, w - 2 * margin);
+    final panelW = tpl == 1 ? min(w * 0.8, w - 2 * margin) : w - 2 * margin;
     final panelX = (s.stampPosition == 1 || s.stampPosition == 3)
         ? w - margin - panelW
         : margin;
@@ -146,16 +174,23 @@ class StampService {
       final left = rowsBudget - rowsH;
       if (left < lineH * 0.9) break;
       final fitLines = (left / (fontSize * 1.3)).floor();
-      final cap = min(i == 0 ? 3 : 2, max(fitLines, 1));
-      final tp = TextPainter(
-        text: TextSpan(
-            text: rows[i].$2,
-            style:
-                TextStyle(color: textColor, fontSize: fontSize, height: 1.3)),
-        textDirection: ui.TextDirection.ltr,
-        maxLines: cap,
-        ellipsis: '…',
-      )..layout(maxWidth: max(textW, 50));
+      // Address (and every other row) may wrap to 3 lines; if it still
+      // does not fit, shrink the font a little instead of ellipsizing
+      // ('Banglad…' must never appear).
+      final cap = min(3, max(fitLines, 1));
+      var rowFs = fontSize;
+      late TextPainter tp;
+      while (true) {
+        tp = TextPainter(
+          text: TextSpan(
+              text: rows[i].$2,
+              style: TextStyle(color: textColor, fontSize: rowFs, height: 1.3)),
+          textDirection: ui.TextDirection.ltr,
+          maxLines: cap,
+        )..layout(maxWidth: max(textW, 50));
+        if (!tp.didExceedMaxLines || rowFs <= fontSize * 0.7) break;
+        rowFs *= 0.92;
+      }
       painters.add(tp);
       rowsH += max(tp.height, lineH);
     }
@@ -170,25 +205,38 @@ class StampService {
     c.drawImageRect(img, srcRect, Rect.fromLTWH(0, 0, w, h), Paint());
 
     // ---- shared drawing helpers (also used by templates 4-9) ----
+    // Text that must fit maxLines / maxW shrinks its font (down to
+    // 55%) instead of ellipsizing, so titles, addresses and stat
+    // values always show whole ('13.1…', '101…', 'Banglad…' are the
+    // bugs this replaces). Callers may compute a negative width when
+    // fixed columns crowd a narrow panel; never hand TextPainter a
+    // bad width.
     TextPainter tp(String t, double size,
-            {bool bold = false,
-            Color? color,
-            double maxW = 100000,
-            int? maxLines}) =>
-        TextPainter(
+        {bool bold = false,
+        Color? color,
+        double maxW = 100000,
+        int? maxLines}) {
+      var fs = size;
+      while (true) {
+        final p = TextPainter(
           text: TextSpan(
               text: t,
               style: TextStyle(
                   color: color ?? textColor,
-                  fontSize: size,
+                  fontSize: fs,
                   fontWeight: bold ? FontWeight.bold : FontWeight.normal,
                   height: 1.25)),
           textDirection: ui.TextDirection.ltr,
           maxLines: maxLines,
-          ellipsis: maxLines == null ? null : '…',
-          // Callers may compute a negative width when fixed columns
-          // crowd a narrow panel; never hand TextPainter a bad width.
         )..layout(maxWidth: max(maxW, 8.0));
+        if (maxLines == null ||
+            (!p.didExceedMaxLines && p.width <= max(maxW, 8.0) + 1) ||
+            fs <= size * 0.55) {
+          return p;
+        }
+        fs *= 0.9;
+      }
+    }
 
     double text(String t, Offset o, double size,
         {bool bold = false,
@@ -362,7 +410,7 @@ class StampService {
         var yy = y;
         for (var i = 0; i < ls.length; i++) {
           final p = tp(ls[i], size == 0 ? fs : size,
-              bold: firstBold && i == 0, maxW: maxW, maxLines: 2);
+              bold: firstBold && i == 0, maxW: maxW, maxLines: 3);
           p.paint(c, Offset(x, yy));
           yy += max(p.height, lh * (size == 0 ? 1 : size / fs));
         }
@@ -372,7 +420,7 @@ class StampService {
       double linesH(List<String> ls, double maxW, {double size = 0}) {
         var sum = 0.0;
         for (final l in ls) {
-          final p = tp(l, size == 0 ? fs : size, maxW: maxW, maxLines: 2);
+          final p = tp(l, size == 0 ? fs : size, maxW: maxW, maxLines: 3);
           sum += max(p.height, lh * (size == 0 ? 1 : size / fs));
         }
         return sum;
@@ -384,22 +432,22 @@ class StampService {
         final mapW = hasMap ? min(300 * k * mapScale, pw * 0.34) : 0.0;
         final rightItems = <(IconData, String)>[
           if (s.showWeather && d.temp != null)
-            (Icons.thermostat, '${d.temp!.toStringAsFixed(2)}° C'),
+            (Icons.thermostat, '${d.temp!.toStringAsFixed(1)}°C'),
           if (s.showCompass)
             (Icons.explore, '${d.heading.round()}° ${compassShort(d.heading)}'),
-          if (s.showSensor) (Icons.explore, '${d.mag.toStringAsFixed(2)} µT'),
+          if (s.showSensor) (Icons.explore, '${d.mag.toStringAsFixed(1)} µT'),
         ];
         final rightW = rightItems.isEmpty ? 0.0 : min(185 * k, pw * 0.24);
         final panelX2 = px + (mapW > 0 ? mapW + gap : 0);
         final panelW2 = pw - (panelX2 - px);
         final innerW = panelW2 - 2 * pad - (rightW > 0 ? rightW + gap : 0);
         final titleP = s.showAddress
-            ? tp('$title$flagT', 34 * k, bold: true, maxW: innerW, maxLines: 2)
+            ? tp('$title$flagT', 34 * k, bold: true, maxW: innerW, maxLines: 3)
             : null;
         final ls = lines(plus: true);
         final bottom = <(IconData, String)>[
           if (s.showWeather && d.wind != null)
-            (Icons.air, '${d.wind!.toStringAsFixed(2)} km/h'),
+            (Icons.air, '${d.wind!.toStringAsFixed(1)} km/h'),
           if (s.showWeather && d.hum != null)
             (Icons.water_drop, '${d.hum!.round()}%'),
           if (s.showAltitude) (Icons.terrain, '${d.alt.round()} m'),
@@ -445,7 +493,7 @@ class StampService {
         // DateTime: huge time | yellow divider | date + weekday, no map.
         final innerW = pw - 2 * pad;
         final titleP = s.showAddress
-            ? tp('$title$flagT', 33 * k, bold: true, maxW: innerW, maxLines: 2)
+            ? tp('$title$flagT', 33 * k, bold: true, maxW: innerW, maxLines: 3)
             : null;
         final ls = lines(note: true);
         final panelH =
@@ -505,7 +553,7 @@ class StampService {
         final mapW = hasMap ? min(300 * k * mapScale, pw * 0.36) : 0.0;
         final innerW = pw - mapW - 2 * pad;
         final titleP = s.showAddress
-            ? tp('$title$flagT', 34 * k, bold: true, maxW: innerW, maxLines: 2)
+            ? tp('$title$flagT', 34 * k, bold: true, maxW: innerW, maxLines: 3)
             : null;
         final ls = lines(note: true);
         final panelH = 2 * pad + (titleP?.height ?? 0) + linesH(ls, innerW);
@@ -531,7 +579,7 @@ class StampService {
         final leftW = hasMap ? min(300 * k * mapScale, pw * 0.36) : 0.0;
         final innerW = pw - 2 * pad - (leftW > 0 ? leftW + gap : 0);
         final titleP = s.showAddress
-            ? tp('$title$flagT', 34 * k, bold: true, maxW: innerW, maxLines: 2)
+            ? tp('$title$flagT', 34 * k, bold: true, maxW: innerW, maxLines: 3)
             : null;
         final ls = lines(note: true);
         final contentH = (titleP?.height ?? 0) + linesH(ls, innerW);
@@ -571,20 +619,20 @@ class StampService {
         final rightW = pw - leftW - gap;
         final innerW = rightW - 2 * pad;
         final titleP = s.showAddress
-            ? tp('$title$flagT', 30 * k, bold: true, maxW: innerW, maxLines: 2)
+            ? tp('$title$flagT', 30 * k, bold: true, maxW: innerW, maxLines: 3)
             : null;
         final ls = lines(plus: true, author: true);
         final grid = <(IconData, String)>[
           if (s.showAltitude) (Icons.terrain, '${d.alt.round()} m'),
           if (s.showWeather && d.temp != null)
-            (Icons.thermostat, '${d.temp!.toStringAsFixed(2)}° C'),
-          if (s.showSensor) (Icons.explore, '${d.mag.toStringAsFixed(2)} µT'),
+            (Icons.thermostat, '${d.temp!.toStringAsFixed(1)}°C'),
+          if (s.showSensor) (Icons.explore, '${d.mag.toStringAsFixed(1)} µT'),
           if (s.showWeather && d.wind != null)
-            (Icons.air, '${d.wind!.toStringAsFixed(2)} km/h'),
+            (Icons.air, '${d.wind!.toStringAsFixed(1)} km/h'),
           if (s.showWeather && d.hum != null)
             (Icons.water_drop, '${d.hum!.round()}%'),
           if (s.showWeather && d.pres != null)
-            (Icons.speed, '${d.pres!.round()} hpa'),
+            (Icons.speed, '${d.pres!.round()} hPa'),
           if (s.showAccuracy) (Icons.my_location, '${d.acc.round()} m'),
         ];
         final gridRows = grid.isEmpty ? 0 : (grid.length / 4).ceil();
@@ -679,7 +727,7 @@ class StampService {
         }
         y = drawLines(ls, x, y, innerW, size: 23 * k);
         if (s.showCompass) {
-          text('Azimuth/Bearing : ${d.heading.toStringAsFixed(2)}°',
+          text('Azimuth/Bearing : ${d.heading.toStringAsFixed(1)}°',
               Offset(x, y), 23 * k,
               maxW: innerW, maxLines: 1);
           y += 32 * k;
@@ -719,7 +767,9 @@ class StampService {
 
       drawQrOverlay(atTop);
       drawWatermark(atTop);
-      return _finish(rec, w, h, d, outPath);
+      final done = await _finish(rec, w, h, d, outPath);
+      img.dispose();
+      return done;
     }
 
     // Stamp card: rounded panel inset from the photo edges.
@@ -762,17 +812,8 @@ class StampService {
                   ? '© OpenStreetMap, © CARTO'
                   : '© OpenStreetMap';
       if (attr.isNotEmpty) {
-        final ap = TextPainter(
-          text: TextSpan(
-              text: attr,
-              style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 11 * k,
-                  backgroundColor: const Color.fromRGBO(0, 0, 0, 0.45))),
-          textDirection: ui.TextDirection.ltr,
-          maxLines: 1,
-          ellipsis: '…',
-        )..layout(maxWidth: max(mapSize - 8 * k, 8.0));
+        final ap = tp(attr, 11 * k,
+            color: Colors.white, maxW: mapSize - 8 * k, maxLines: 1);
         ap.paint(c, Offset(dst.left + 4 * k, dst.bottom - ap.height - 3 * k));
       }
       c.restore();
@@ -838,28 +879,11 @@ class StampService {
           textDirection: ui.TextDirection.ltr,
         )..layout();
         iconTp.paint(c, Offset(chipX + 10 * k, chipY + (chipH - 26 * k) / 2));
-        final valueTp = TextPainter(
-          text: TextSpan(
-              text: chip.$2,
-              style: TextStyle(
-                  color: textColor,
-                  fontSize: 21 * k,
-                  fontWeight: FontWeight.bold,
-                  height: 1.1)),
-          textDirection: ui.TextDirection.ltr,
-          maxLines: 1,
-          ellipsis: '…',
-        )..layout(maxWidth: max(chipW - 46 * k, 8.0));
+        final valueTp =
+            tp(chip.$2, 21 * k, bold: true, maxW: chipW - 46 * k, maxLines: 1);
         valueTp.paint(c, Offset(chipX + 44 * k, chipY + 8 * k));
-        final labelTp = TextPainter(
-          text: TextSpan(
-              text: chip.$3,
-              style: TextStyle(
-                  color: subTextColor, fontSize: 15 * k, height: 1.1)),
-          textDirection: ui.TextDirection.ltr,
-          maxLines: 1,
-          ellipsis: '…',
-        )..layout(maxWidth: max(chipW - 46 * k, 8.0));
+        final labelTp = tp(chip.$3, 15 * k,
+            color: subTextColor, maxW: chipW - 46 * k, maxLines: 1);
         labelTp.paint(
             c, Offset(chipX + 44 * k, chipY + 8 * k + valueTp.height));
         chipY += chipH + 10 * k;
@@ -875,48 +899,153 @@ class StampService {
 
     drawWatermark(stampAtTop);
 
-    return _finish(rec, w, h, d, outPath);
+    final done = await _finish(rec, w, h, d, outPath);
+    img.dispose();
+    return done;
   }
 
   static Future<File> _finish(ui.PictureRecorder rec, double w, double h,
       StampData d, String outPath) async {
-    final out = await rec
-        .endRecording()
-        .toImage(w.round().clamp(1, 100000), h.round().clamp(1, 100000));
-    final pngData = await out.toByteData(format: ui.ImageByteFormat.png);
-    if (pngData == null) throw StateError('Could not encode stamped photo');
-    final png = pngData.buffer.asUint8List();
-    final jpg = await FlutterImageCompress.compressWithList(png,
-        minWidth: w.round(),
-        minHeight: h.round(),
-        quality: 92,
-        format: CompressFormat.jpeg);
-    return File(outPath).writeAsBytes(ExifService.embed(jpg, d));
+    final iw = w.round().clamp(1, 100000), ih = h.round().clamp(1, 100000);
+    final pic = rec.endRecording();
+    final out = await pic.toImage(iw, ih);
+    pic.dispose();
+    try {
+      // Fast path: rawRgba -> uncompressed BMP (a byte shuffle, no
+      // codec) -> native JPEG. PNG-encoding a full photo just to
+      // decode it again for JPEG was the slowest step of stamping.
+      // flutter_image_compress needs an encoded image, and BMP is
+      // the cheapest encoding there is; if a platform decoder ever
+      // rejects it, fall back to the old PNG path below.
+      Uint8List? jpg;
+      try {
+        final raw = await out.toByteData(format: ui.ImageByteFormat.rawRgba);
+        if (raw != null) {
+          final bmp = _bmp24(
+              raw.buffer.asUint8List(raw.offsetInBytes, raw.lengthInBytes),
+              iw,
+              ih);
+          final outJpg = await FlutterImageCompress.compressWithList(bmp,
+              minWidth: iw,
+              minHeight: ih,
+              quality: 90,
+              format: CompressFormat.jpeg);
+          // Sanity: a real JPEG starts with the SOI marker FF D8.
+          if (outJpg.length > 2 && outJpg[0] == 0xFF && outJpg[1] == 0xD8) {
+            jpg = outJpg;
+          }
+        }
+      } catch (_) {
+        jpg = null; // fall through to PNG
+      }
+      if (jpg == null) {
+        final pngData = await out.toByteData(format: ui.ImageByteFormat.png);
+        if (pngData == null) {
+          throw StateError('Could not encode stamped photo');
+        }
+        jpg = await FlutterImageCompress.compressWithList(
+            pngData.buffer.asUint8List(),
+            minWidth: iw,
+            minHeight: ih,
+            quality: 90,
+            format: CompressFormat.jpeg);
+      }
+      return await File(outPath).writeAsBytes(ExifService.embed(jpg, d));
+    } finally {
+      out.dispose();
+    }
+  }
+
+  /// 24-bit BMP (bottom-up BGR) from raw RGBA bytes. Rows are padded
+  /// to a 4-byte stride, per the BMP spec.
+  static Uint8List _bmp24(Uint8List rgba, int w, int h) {
+    final stride = ((w * 3 + 3) ~/ 4) * 4;
+    final bmp = Uint8List(54 + stride * h);
+    final hdr = ByteData.view(bmp.buffer);
+    hdr.setUint8(0, 0x42); // 'B'
+    hdr.setUint8(1, 0x4D); // 'M'
+    hdr.setUint32(2, bmp.length, Endian.little);
+    hdr.setUint32(10, 54, Endian.little); // pixel data offset
+    hdr.setUint32(14, 40, Endian.little); // BITMAPINFOHEADER size
+    hdr.setInt32(18, w, Endian.little);
+    hdr.setInt32(22, h, Endian.little); // positive = bottom-up
+    hdr.setUint16(26, 1, Endian.little); // planes
+    hdr.setUint16(28, 24, Endian.little); // bits per pixel
+    hdr.setUint32(34, stride * h, Endian.little);
+    for (var y = 0; y < h; y++) {
+      var src = (h - 1 - y) * w * 4;
+      var dst = 54 + y * stride;
+      for (var x = 0; x < w; x++) {
+        bmp[dst] = rgba[src + 2];
+        bmp[dst + 1] = rgba[src + 1];
+        bmp[dst + 2] = rgba[src];
+        src += 4;
+        dst += 3;
+      }
+    }
+    return bmp;
   }
 
   /// Company logo if the user picked one, else the app logo.
+  /// Decoded once and cached statically across shots; a company logo
+  /// is keyed by path + mtime so replacing the file still updates it.
   static Future<ui.Image?> _loadLogo(Settings s) async {
+    var key = 'asset';
     if (s.companyLogoPath.isNotEmpty) {
       try {
-        final f = File(s.companyLogoPath);
-        if (await f.exists()) {
-          return (await (await ui.instantiateImageCodec(await f.readAsBytes(),
-                      targetWidth: 256))
-                  .getNextFrame())
-              .image;
+        final stat = await File(s.companyLogoPath).stat();
+        if (stat.type != FileSystemEntityType.notFound) {
+          key = '${s.companyLogoPath}@${stat.modified.millisecondsSinceEpoch}';
         }
       } catch (_) {
-        // Corrupt/unreadable company logo: fall through to the app logo.
+        // Unreadable company logo: fall through to the app logo.
       }
     }
+    if (_logoCacheKey == key) return _logoCacheImage;
+    ui.Image? img;
+    if (key != 'asset') {
+      try {
+        img = (await (await ui.instantiateImageCodec(
+                    await File(s.companyLogoPath).readAsBytes(),
+                    targetWidth: 256))
+                .getNextFrame())
+            .image;
+      } catch (_) {
+        img = null; // corrupt company logo: try the app logo below
+      }
+    }
+    if (img == null) {
+      try {
+        final b = await rootBundle.load('assets/logos/logo.png');
+        img = (await (await ui.instantiateImageCodec(b.buffer.asUint8List(),
+                    targetWidth: 256))
+                .getNextFrame())
+            .image;
+        key = 'asset';
+      } catch (_) {
+        img = null;
+      }
+    }
+    _logoCacheKey = key;
+    _logoCacheImage = img;
+    return img;
+  }
+
+  /// Warm the tile + logo caches before capture (call on GPS fix /
+  /// location update, throttled by the caller) so stamping after the
+  /// shutter does no network or logo decode work. The background
+  /// fetch may take up to 8 s; a capture in the meantime only waits
+  /// 2.5 s for it (see render) and the fetch still finishes and
+  /// caches for the next shot. Never throws.
+  static Future<void> prefetch(double lat, double lon, Settings s) async {
     try {
-      final b = await rootBundle.load('assets/logos/logo.png');
-      return (await (await ui.instantiateImageCodec(b.buffer.asUint8List(),
-                  targetWidth: 256))
-              .getNextFrame())
-          .image;
+      await Future.wait<Object?>([
+        if (s.showMap)
+          _tile(lat, lon, s, netTimeout: const Duration(seconds: 8)),
+        if (s.showLogo) _loadLogo(s),
+      ]);
     } catch (_) {
-      return null;
+      // Warming is best-effort only.
     }
   }
 
@@ -925,7 +1054,25 @@ class StampService {
   /// 2 Google Static Maps (user's own API key). Missing key = OSM.
   /// Satellite (mapType 1): Google hybrid, or Esri World Imagery tiles.
   static Future<(ui.Image, double, double)?> _tile(
-      double lat, double lon, Settings s) async {
+      double lat, double lon, Settings s,
+      {Duration netTimeout = const Duration(milliseconds: 2500)}) {
+    // Share one fetch between a prefetch and a capture-time render
+    // for (nearly) the same spot; the first caller's timeout wins.
+    final flightKey =
+        '${s.mapProvider}/${s.mapType}/${lat.toStringAsFixed(4)},${lon.toStringAsFixed(4)}';
+    final running = _tileInFlight[flightKey];
+    if (running != null) return running;
+    final fetch = _fetchTile(lat, lon, s, netTimeout);
+    _tileInFlight[flightKey] = fetch;
+    return fetch.whenComplete(() {
+      if (identical(_tileInFlight[flightKey], fetch)) {
+        _tileInFlight.remove(flightKey);
+      }
+    });
+  }
+
+  static Future<(ui.Image, double, double)?> _fetchTile(
+      double lat, double lon, Settings s, Duration netTimeout) async {
     try {
       const z = 16;
       final provider = (s.mapProvider == 1 && s.cartoKey.trim().isNotEmpty) ||
@@ -1015,13 +1162,13 @@ class StampService {
         });
         final r = await http.get(url, headers: {
           'User-Agent': OfflineMapService.userAgent
-        }).timeout(const Duration(seconds: 4));
+        }).timeout(netTimeout);
         if (r.statusCode != 200) return null; // don't cache failures
         await OfflineMapService.writeGoogle(lat, lon, s.mapType, r.bodyBytes);
         return decode(r.bodyBytes, (0.5, 0.5));
       }
       final bytes = await OfflineMapService.fetchTileBytes(layer, z, x, y,
-          cartoKey: s.cartoKey);
+          cartoKey: s.cartoKey, timeout: netTimeout);
       if (bytes == null) return null;
       return decode(bytes, (xf - x, yf - y));
     } catch (_) {
