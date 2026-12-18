@@ -21,17 +21,47 @@ String plusCode(double lat, double lon) {
 }
 
 String compassName(double d) {
-  const n = ['North', 'Northeast', 'East', 'Southeast', 'South', 'Southwest', 'West', 'Northwest'];
+  const n = [
+    'North',
+    'Northeast',
+    'East',
+    'Southeast',
+    'South',
+    'Southwest',
+    'West',
+    'Northwest'
+  ];
   return n[((((d % 360) + 360) % 360) / 45 + 0.5).floor() % 8];
 }
 
 String _dms(double v, String pos, String neg) {
   final a = v.abs();
-  final d = a.floor();
-  final m = ((a - d) * 60).floor();
-  final s = ((a - d) * 60 - m) * 60;
+  var d = a.floor();
+  var m = ((a - d) * 60).floor();
+  var s = ((a - d) * 60 - m) * 60;
+  if (s >= 59.995) {
+    // Rounding would print 60.00"; carry into minutes/degrees instead.
+    s = 0;
+    if (++m == 60) {
+      m = 0;
+      d++;
+    }
+  }
   return '$d°$m\'${s.toStringAsFixed(2)}"${v >= 0 ? pos : neg}';
 }
+
+/// US AQI band label (Open-Meteo `us_aqi`).
+String aqiLabel(double aqi) => aqi <= 50
+    ? 'Good'
+    : aqi <= 100
+        ? 'Moderate'
+        : aqi <= 150
+            ? 'Unhealthy for Sensitive Groups'
+            : aqi <= 200
+                ? 'Unhealthy'
+                : aqi <= 300
+                    ? 'Very Unhealthy'
+                    : 'Hazardous';
 
 /// format 0 = decimal degrees, 1 = degrees/minutes/seconds
 String fmtCoord(double lat, double lon, int format) => format == 1
