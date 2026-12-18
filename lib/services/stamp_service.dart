@@ -1,96 +1,768 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:math';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:http/http.dart' as http;
+import 'package:intl/intl.dart';
 import '../models/models.dart';
+import '../utils/helpers.dart';
 import 'exif_service.dart';
+import 'offline_map_service.dart';
+import 'qr_service.dart';
 import 'settings.dart';
 
 class StampService {
   static final _tileCache = <String, (ui.Image, double, double)?>{};
 
-  /// Draws the stamp on the photo, embeds EXIF metadata, saves as JPG.
+  /// Center-crop rectangle for the chosen aspect ratio setting.
+  /// 0 = 1:1, 1 = 4:3, 2 = 16:9, 3 = Full (no crop). Portrait photos use
+  /// the tall form (3:4 / 9:16), landscape photos the wide form.
+  static Rect _cropRect(double w, double h, int aspectRatio) {
+    if (aspectRatio == 3) return Rect.fromLTWH(0, 0, w, h);
+    final portrait = h > w;
+    final target = aspectRatio == 0
+        ? 1.0
+        : aspectRatio == 1
+            ? (portrait ? 3 / 4 : 4 / 3)
+            : (portrait ? 9 / 16 : 16 / 9);
+    var cw = w, ch = w / target;
+    if (ch > h) {
+      ch = h;
+      cw = h * target;
+    }
+    return Rect.fromLTWH((w - cw) / 2, (h - ch) / 2, cw, ch);
+  }
+
+  /// Draws the stamp card on the photo, embeds EXIF metadata, saves as JPG.
   /// Runs after capture (background), never blocks the shutter.
   static Future<File> render(
       String src, StampData d, Settings s, String outPath) async {
     final codec = await ui.instantiateImageCodec(await File(src).readAsBytes(),
         targetWidth: 2048);
     final img = (await codec.getNextFrame()).image;
-    final w = img.width.toDouble(), h = img.height.toDouble();
+    final srcRect =
+        _cropRect(img.width.toDouble(), img.height.toDouble(), s.aspectRatio);
+    final w = srcRect.width, h = srcRect.height;
     final landscape =
         s.stampOrientation == 2 || (s.stampOrientation == 0 && w >= h);
-    final k = (landscape ? w : max(w, h * 0.75)) / 1080 * s.fontSize;
-    final pad = 24 * k, gap = 18 * k, mapSize = (landscape ? 220 : 170) * k;
-    final fontSize = 27 * k, lineH = fontSize * 1.45, iconS = fontSize * 1.05;
+    // Scale cap: at max font size / narrow portrait / short landscape
+    // (panorama) the design must still fit the photo. 700 design units
+    // wide leaves tpl9 a usable text column; 640 tall covers the
+    // tallest template (9) with every line wrapped to its cap.
+    var k =
+        (landscape ? w : max(w, h * 0.75)) / 1080 * s.fontSize.clamp(0.6, 1.6);
+    k = min(k, min(w / 700, h / 640));
+    final pad = 22 * k, gap = 16 * k;
+    // Template sizing: 0 Classic, 1 Compact (smaller), 2 Pro (full),
+    // 3 Minimal (few rows, no chips).
+    final tpl = s.stampTemplate.clamp(0, 9);
+    var mapSize = (tpl == 1
+            ? 150
+            : tpl == 3
+                ? 160
+                : landscape
+                    ? 230
+                    : 200) *
+        k *
+        [0.75, 1.0, 1.3][s.mapSizePref.clamp(0, 2)];
+    // Panel theme / accent / text colors from the Stamp Editor.
+    final accent = Color(Settings.stampAccentColors[
+        s.accentColor.clamp(0, Settings.stampAccentColors.length - 1)]);
+    final lightPanel = s.panelTheme == 1;
+    final textColor = lightPanel ? const Color(0xFF14202B) : Colors.white;
+    final subTextColor = lightPanel
+        ? const Color.fromRGBO(20, 32, 43, 0.75)
+        : const Color.fromRGBO(255, 255, 255, 0.75);
+    final fontSize = (tpl == 1 ? 22 : 26) * k,
+        lineH = fontSize * 1.42,
+        iconS = fontSize * 1.05;
+    final margin = 18 * k;
 
     final tile = s.showMap ? await _tile(d.lat, d.lon, s) : null;
-    final logo = s.showLogo ? await _loadLogo() : null;
-    final logoS = logo == null ? 0.0 : 100 * k;
+    final logo = s.showLogo ? await _loadLogo(s) : null;
 
-    // Lay out each stamp row: [icon] text (text may wrap).
+    // Right-side icon chips: weather, compass heading, altitude.
+    final chips = <(IconData, String, String)>[
+      if (tpl == 2 && s.showAccuracy)
+        (Icons.gps_fixed, '±${d.acc.round()} m', 'Accuracy'),
+      if (s.showWeather && d.temp != null)
+        (Icons.thermostat, '${d.temp!.round()}°C', 'Weather'),
+      if (s.showCompass)
+        (
+          Icons.explore,
+          '${compassShort(d.heading)} ${d.heading.round()}°',
+          'Direction'
+        ),
+      if (s.showAltitude) (Icons.terrain, '${d.alt.round()} m', 'Altitude'),
+    ];
+    if (tpl == 1 || tpl == 3) chips.clear();
+    final chipW = chips.isEmpty ? 0.0 : 148 * k;
+    // Optional QR column (Google Maps link) at the panel's right side.
+    final qrSize = s.showQr ? 150 * k : 0.0;
+    final rightW = [chipW, qrSize].reduce(max);
+    final chipH = 58 * k;
+    final chipsH = chips.isEmpty
+        ? 0.0
+        : chips.length * chipH + (chips.length - 1) * 10 * k;
+    final rightH =
+        chipsH + (qrSize == 0 ? 0 : (chipsH == 0 ? 0 : gap) + qrSize);
+
+    // Lay out each detail row: [icon] text (text may wrap, capped).
     final rows = d.rows(s);
-    final textW = landscape
-        ? w -
-            2 * pad -
-            (tile == null ? 0 : mapSize + gap) -
-            (logo == null ? 0 : logoS + gap) -
-            iconS -
-            gap * 0.6
-        : w - 2 * pad - iconS - gap * 0.6;
+    // Stamp position: 0 bottom-left, 1 bottom-right, 2 top-left, 3 top-right.
+    // Panel never crosses the opposite margin on narrow photos.
+    final panelW = min(w * 0.88, w - 2 * margin);
+    final panelX = (s.stampPosition == 1 || s.stampPosition == 3)
+        ? w - margin - panelW
+        : margin;
+    // Shrink the mini-map before squeezing the text column below a
+    // readable width (large map + chips/QR + max font, narrow portrait).
+    if (tile != null) {
+      final room = panelW -
+          2 * pad -
+          (rightW == 0 ? 0 : rightW + gap) -
+          iconS -
+          gap * 0.6 -
+          gap -
+          170 * k;
+      mapSize = min(mapSize, max(room, 0.0));
+    }
+    final textW = panelW -
+        2 * pad -
+        (tile == null || mapSize == 0 ? 0 : mapSize + gap) -
+        (rightW == 0 ? 0 : rightW + gap) -
+        iconS -
+        gap * 0.6;
     final painters = <TextPainter>[];
     var rowsH = 0.0;
-    for (final r in rows) {
+    // Total row budget so the panel itself always fits the photo height;
+    // long address (first row) gets 3 lines, other rows 2, then rows
+    // degrade to 1 line / are dropped instead of pushing off-photo.
+    final rowsBudget = max(lineH, h - 2 * margin - 2 * pad);
+    for (var i = 0; i < rows.length; i++) {
+      final left = rowsBudget - rowsH;
+      if (left < lineH * 0.9) break;
+      final fitLines = (left / (fontSize * 1.3)).floor();
+      final cap = min(i == 0 ? 3 : 2, max(fitLines, 1));
       final tp = TextPainter(
         text: TextSpan(
-            text: r.$2,
-            style: TextStyle(
-                color: Colors.white, fontSize: fontSize, height: 1.3)),
+            text: rows[i].$2,
+            style:
+                TextStyle(color: textColor, fontSize: fontSize, height: 1.3)),
         textDirection: TextDirection.ltr,
+        maxLines: cap,
+        ellipsis: '…',
       )..layout(maxWidth: max(textW, 50));
       painters.add(tp);
       rowsH += max(tp.height, lineH);
     }
 
-    final headerH = landscape ? 0.0 : max(tile == null ? 0.0 : mapSize, logoS);
-    final panelH = (landscape
-            ? max(rowsH, tile == null ? 0.0 : mapSize)
-            : headerH + gap + rowsH) +
-        2 * pad;
-    final top = s.stampTop ? 0.0 : h - panelH;
+    final contentH = max(rowsH, max(tile == null ? 0.0 : mapSize, rightH));
+    final panelH = contentH + 2 * pad;
+    final stampAtTop = s.stampPosition >= 2;
+    final panelTop = stampAtTop ? margin : h - margin - panelH;
 
     final rec = ui.PictureRecorder();
     final c = Canvas(rec);
-    c.drawImage(img, Offset.zero, Paint());
-    // Rounded panel with a soft top edge for readability on any background.
-    final panel = RRect.fromRectAndCorners(
-      Rect.fromLTWH(0, top, w, panelH),
-      topLeft: Radius.circular(s.stampTop ? 0 : 28 * k),
-      topRight: Radius.circular(s.stampTop ? 0 : 28 * k),
-      bottomLeft: Radius.circular(s.stampTop ? 28 * k : 0),
-      bottomRight: Radius.circular(s.stampTop ? 28 * k : 0),
-    );
-    c.drawRRect(panel, Paint()..color = Color.fromRGBO(0, 0, 0, s.opacity));
+    c.drawImageRect(img, srcRect, Rect.fromLTWH(0, 0, w, h), Paint());
 
-    void drawTile(double x, double y) {
+    // ---- shared drawing helpers (also used by templates 4-9) ----
+    TextPainter tp(String t, double size,
+            {bool bold = false,
+            Color? color,
+            double maxW = 100000,
+            int? maxLines}) =>
+        TextPainter(
+          text: TextSpan(
+              text: t,
+              style: TextStyle(
+                  color: color ?? textColor,
+                  fontSize: size,
+                  fontWeight: bold ? FontWeight.bold : FontWeight.normal,
+                  height: 1.25)),
+          textDirection: TextDirection.ltr,
+          maxLines: maxLines,
+          ellipsis: maxLines == null ? null : '…',
+          // Callers may compute a negative width when fixed columns
+          // crowd a narrow panel; never hand TextPainter a bad width.
+        )..layout(maxWidth: max(maxW, 8.0));
+
+    double text(String t, Offset o, double size,
+        {bool bold = false,
+        Color? color,
+        double maxW = 100000,
+        int? maxLines}) {
+      final p =
+          tp(t, size, bold: bold, color: color, maxW: maxW, maxLines: maxLines);
+      p.paint(c, o);
+      return p.height;
+    }
+
+    void icon(IconData ic, Offset o, double size, Color color) {
+      TextPainter(
+        text: TextSpan(
+            text: String.fromCharCode(ic.codePoint),
+            style: TextStyle(
+                fontSize: size, fontFamily: ic.fontFamily, color: color)),
+        textDirection: TextDirection.ltr,
+      )
+        ..layout()
+        ..paint(c, o);
+    }
+
+    /// Icon + text on one line; returns the total width used.
+    double iconText(IconData ic, String t, Offset o, double size,
+        {Color? iconColor, bool bold = false, double maxW = 100000}) {
+      icon(ic, o, size * 1.15, iconColor ?? accent);
+      // One line only: grid/column callers reserve fixed row heights.
+      final p = tp(t, size, bold: bold, maxW: maxW - size * 1.35, maxLines: 1);
+      p.paint(c, o + Offset(size * 1.35, size * 0.08));
+      return size * 1.35 + p.width;
+    }
+
+    void panelRect(Rect r, {double? radius}) {
+      final rr = RRect.fromRectAndRadius(
+          r, Radius.circular(radius ?? s.cornerRadius * k));
+      if (s.panelTheme != 4) {
+        c.drawRRect(
+            rr,
+            Paint()
+              ..color =
+                  Color(Settings.stampPanelColors[s.panelTheme.clamp(0, 4)])
+                      .withValues(alpha: s.opacity));
+      }
+      c.drawRRect(
+          rr,
+          Paint()
+            ..color = accent.withValues(alpha: 0.35)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.5 * k);
+    }
+
+    void tileRect(Rect dst, {double radius = 16}) {
       if (tile == null) return;
-      final dst = Rect.fromLTWH(x, y, mapSize, mapSize);
       c.save();
-      c.clipRRect(RRect.fromRectAndRadius(dst, Radius.circular(14 * k)));
+      c.clipRRect(RRect.fromRectAndRadius(dst, Radius.circular(radius * k)));
       c.drawImageRect(
           tile.$1,
           Rect.fromLTWH(
               0, 0, tile.$1.width.toDouble(), tile.$1.height.toDouble()),
           dst,
           Paint());
-      // Map attribution (required by OpenStreetMap / CARTO).
-      final attr = s.mapProvider == 1 && s.cartoKey.trim().isNotEmpty
-          ? '© OpenStreetMap, © CARTO'
-          : s.mapProvider == 2 && s.googleKey.trim().isNotEmpty
-              ? ''
-              : '© OpenStreetMap';
+      final google = s.mapProvider == 2 && s.googleKey.trim().isNotEmpty;
+      final attr = google
+          ? ''
+          : s.mapType == 1
+              ? 'Esri, Maxar, Earthstar Geographics'
+              : s.mapProvider == 1 && s.cartoKey.trim().isNotEmpty
+                  ? '© OpenStreetMap, © CARTO'
+                  : '© OpenStreetMap';
+      if (attr.isNotEmpty) {
+        final ap = tp(attr, 11 * k,
+            color: Colors.white, maxW: dst.width - 8 * k, maxLines: 1);
+        c.drawRect(
+            Rect.fromLTWH(dst.left + 2 * k, dst.bottom - ap.height - 5 * k,
+                ap.width + 6 * k, ap.height + 3 * k),
+            Paint()..color = const Color.fromRGBO(0, 0, 0, 0.45));
+        ap.paint(c, Offset(dst.left + 5 * k, dst.bottom - ap.height - 3 * k));
+      }
+      c.restore();
+      final pin = Offset(
+          dst.left + tile.$2 * dst.width, dst.top + tile.$3 * dst.height);
+      c.drawCircle(pin, 9 * k, Paint()..color = Colors.white);
+      c.drawCircle(pin, 6 * k, Paint()..color = Colors.red);
+    }
+
+    // Small watermark chip on the corner opposite the stamp card.
+    void drawWatermark(bool atTop) {
+      final wmLabel = s.showWatermark ? s.watermarkText.trim() : '';
+      if (wmLabel.isEmpty && logo == null) return;
+      final wmLogoS = logo == null ? 0.0 : 30 * k;
+      // Long custom watermark: ellipsize inside the photo width
+      // instead of pushing the chip off the opposite edge.
+      final wmText = tp(wmLabel, 20 * k,
+          bold: true,
+          color: Colors.white,
+          maxW: w - 2 * margin - 24 * k - wmLogoS - 8 * k,
+          maxLines: 1);
+      final wmW = (wmLabel.isEmpty ? 0 : wmText.width) +
+          wmLogoS +
+          (logo == null || wmLabel.isEmpty ? 0 : 8 * k) +
+          24 * k;
+      final wmH = 42 * k;
+      final wmX = (s.stampPosition == 1 || s.stampPosition == 3)
+          ? margin
+          : w - margin - wmW;
+      final wmY = atTop ? h - margin - wmH : margin;
+      c.drawRRect(
+          RRect.fromRectAndRadius(
+              Rect.fromLTWH(wmX, wmY, wmW, wmH), Radius.circular(wmH / 2)),
+          Paint()..color = const Color.fromRGBO(0, 0, 0, 0.45));
+      if (logo != null) {
+        c.drawImageRect(
+            logo,
+            Rect.fromLTWH(0, 0, logo.width.toDouble(), logo.height.toDouble()),
+            Rect.fromLTWH(
+                wmX + 10 * k, wmY + (wmH - wmLogoS) / 2, wmLogoS, wmLogoS),
+            Paint()..filterQuality = FilterQuality.high);
+      }
+      if (wmLabel.isNotEmpty) {
+        wmText.paint(
+            c,
+            Offset(wmX + 12 * k + wmLogoS + (logo == null ? 0 : 8 * k),
+                wmY + (wmH - wmText.height) / 2));
+      }
+    }
+
+    // Optional QR for templates 4/5/7/8/9 (template 6 forces its own big
+    // QR inside the panel; 0-3 draw it in the chips column). Placed in the
+    // corner opposite the panel so it never covers stamp data.
+    void drawQrOverlay(bool atTop) {
+      if (!s.showQr || tpl == 6) return;
+      final qrS = 150 * k;
+      final leftSide = s.stampPosition == 0 || s.stampPosition == 2;
+      final x = leftSide ? margin : w - margin - qrS;
+      final y = atTop ? h - margin - qrS : margin;
+      QrService.draw(c, Rect.fromLTWH(x, y, qrS, qrS), d.lat, d.lon);
+    }
+
+    // ---- templates 4-9 (user-supplied designs) ----
+    if (tpl >= 4) {
+      final pw = w - 2 * margin;
+      final px = margin;
+      final fs = 25 * k, lh = 35 * k;
+      final atTop = s.stampPosition >= 2;
+      final title = d.address.isEmpty ? d.latLong(s) : d.address;
+      final flagT = (s.showFlag && d.flag.isNotEmpty) ? ' ${d.flag}' : '';
+      final mapScale = [0.75, 1.0, 1.3][s.mapSizePref.clamp(0, 2)];
+      final hasMap = s.showMap && tile != null;
+      double topFor(double panelH) => atTop ? margin : h - margin - panelH;
+
+      // Plain info lines shared by several templates.
+      List<String> lines(
+              {bool plus = false,
+              bool gmt = true,
+              bool note = false,
+              bool author = false}) =>
+          [
+            if (s.showAddress && d.address.isNotEmpty) d.plusAddress,
+            if (s.showCoords) d.latLong(s),
+            if (plus && s.showPlusCode) 'Plus Code : ${d.plus}',
+            if (s.showDateTime) gmt ? d.gmtDateTime : d.shortDateTime,
+            if (author && s.showAuthor && d.author.isNotEmpty)
+              'Author: ${d.author}',
+            if (note && s.showNote) d.noteLine,
+          ];
+
+      double drawLines(List<String> ls, double x, double y, double maxW,
+          {double size = 0, bool firstBold = false}) {
+        var yy = y;
+        for (var i = 0; i < ls.length; i++) {
+          final p = tp(ls[i], size == 0 ? fs : size,
+              bold: firstBold && i == 0, maxW: maxW, maxLines: 2);
+          p.paint(c, Offset(x, yy));
+          yy += max(p.height, lh * (size == 0 ? 1 : size / fs));
+        }
+        return yy;
+      }
+
+      double linesH(List<String> ls, double maxW, {double size = 0}) {
+        var sum = 0.0;
+        for (final l in ls) {
+          final p = tp(l, size == 0 ? fs : size, maxW: maxW, maxLines: 2);
+          sum += max(p.height, lh * (size == 0 ? 1 : size / fs));
+        }
+        return sum;
+      }
+
+      if (tpl == 4) {
+        // Advance: map square left, dark panel right, stats column + row.
+        // Fixed columns shrink first so text keeps a usable width.
+        final mapW = hasMap ? min(300 * k * mapScale, pw * 0.34) : 0.0;
+        final rightItems = <(IconData, String)>[
+          if (s.showWeather && d.temp != null)
+            (Icons.thermostat, '${d.temp!.toStringAsFixed(2)}° C'),
+          if (s.showCompass)
+            (Icons.explore, '${d.heading.round()}° ${compassShort(d.heading)}'),
+          if (s.showSensor)
+            (Icons.attraction, '${d.mag.toStringAsFixed(2)} µT'),
+        ];
+        final rightW = rightItems.isEmpty ? 0.0 : min(185 * k, pw * 0.24);
+        final panelX2 = px + (mapW > 0 ? mapW + gap : 0);
+        final panelW2 = pw - (panelX2 - px);
+        final innerW = panelW2 - 2 * pad - (rightW > 0 ? rightW + gap : 0);
+        final titleP = s.showAddress
+            ? tp('$title$flagT', 34 * k, bold: true, maxW: innerW, maxLines: 2)
+            : null;
+        final ls = lines(plus: true);
+        final bottom = <(IconData, String)>[
+          if (s.showWeather && d.wind != null)
+            (Icons.air, '${d.wind!.toStringAsFixed(2)} km/h'),
+          if (s.showWeather && d.hum != null)
+            (Icons.water_drop, '${d.hum!.round()}%'),
+          if (s.showAltitude) (Icons.terrain, '${d.alt.round()} m'),
+        ];
+        var panelH = 2 * pad +
+            (titleP?.height ?? 0) +
+            linesH(ls, innerW) +
+            (bottom.isEmpty ? 0 : lh + 6 * k);
+        if (mapW > 0) panelH = max(panelH, mapW);
+        final top = topFor(panelH);
+        if (mapW > 0) {
+          tileRect(Rect.fromLTWH(px, top, mapW, panelH),
+              radius: s.cornerRadius);
+        }
+        panelRect(Rect.fromLTWH(panelX2, top, panelW2, panelH));
+        var y = top + pad;
+        final x = panelX2 + pad;
+        if (titleP != null) {
+          titleP.paint(c, Offset(x, y));
+          y += titleP.height;
+        }
+        y = drawLines(ls, x, y, innerW);
+        if (bottom.isNotEmpty) {
+          // Equal slots inside the text column; never run into the
+          // stats column / panel edge at narrow widths.
+          final slot = innerW / bottom.length;
+          for (var i = 0; i < bottom.length; i++) {
+            iconText(
+                bottom[i].$1, bottom[i].$2, Offset(x + i * slot, y + 4 * k), fs,
+                maxW: slot - 10 * k);
+          }
+        }
+        if (rightItems.isNotEmpty) {
+          final rx = panelX2 + panelW2 - pad - rightW;
+          final step = (panelH - 2 * pad) / rightItems.length;
+          for (var i = 0; i < rightItems.length; i++) {
+            iconText(rightItems[i].$1, rightItems[i].$2,
+                Offset(rx, top + pad + i * step + step * 0.22), fs,
+                maxW: rightW);
+          }
+        }
+      } else if (tpl == 5) {
+        // DateTime: huge time | yellow divider | date + weekday, no map.
+        final innerW = pw - 2 * pad;
+        final titleP = s.showAddress
+            ? tp('$title$flagT', 33 * k, bold: true, maxW: innerW, maxLines: 2)
+            : null;
+        final ls = lines(note: true);
+        final panelH =
+            2 * pad + 96 * k + (titleP?.height ?? 0) + linesH(ls, innerW);
+        final top = topFor(panelH);
+        panelRect(Rect.fromLTWH(px, top, pw, panelH));
+        final x = px + pad;
+        var y = top + pad;
+        final timeStr = DateFormat('hh:mm a').format(d.capturedAt);
+        // Shrink time/date together on narrow panels instead of
+        // ellipsizing the date away.
+        final timeP =
+            tp(timeStr, min(64 * k, innerW * 0.105), bold: true, maxLines: 1);
+        timeP.paint(c, Offset(x, y + 8 * k));
+        final divX = x + timeP.width + 22 * k;
+        c.drawRect(Rect.fromLTWH(divX, y + 6 * k, 5 * k, 84 * k),
+            Paint()..color = const Color(0xFFFFC400));
+        final dateW = innerW - (divX - x) - 22 * k;
+        text(DateFormat('dd MMMM yyyy').format(d.capturedAt),
+            Offset(divX + 22 * k, y), min(40 * k, dateW / 8.2),
+            bold: true, maxW: dateW, maxLines: 1);
+        text(DateFormat('EEEE').format(d.capturedAt),
+            Offset(divX + 22 * k, y + 50 * k), min(36 * k, dateW / 5.2),
+            bold: true, maxW: dateW, maxLines: 1);
+        y += 96 * k;
+        if (titleP != null) {
+          titleP.paint(c, Offset(x, y));
+          y += titleP.height;
+        }
+        drawLines(ls, x, y, innerW, firstBold: true);
+      } else if (tpl == 6) {
+        // Scan Location: big QR right in a white rounded box (QR forced).
+        final qrS = min(252 * k, pw * 0.32);
+        final innerW = pw - 2 * pad - qrS - gap;
+        final titleP = s.showAddress
+            ? tp('$title$flagT', 38 * k, bold: true, maxW: innerW, maxLines: 3)
+            : null;
+        final ls = lines(gmt: false);
+        final contentH = (titleP?.height ?? 0) + linesH(ls, innerW);
+        final panelH = max(qrS, contentH) + 2 * pad;
+        final top = topFor(panelH);
+        panelRect(Rect.fromLTWH(px, top, pw, panelH));
+        final x = px + pad;
+        var y = top + pad;
+        if (titleP != null) {
+          titleP.paint(c, Offset(x, y));
+          y += titleP.height;
+        }
+        drawLines(ls, x, y, innerW, firstBold: true);
+        final qrRect = Rect.fromLTWH(
+            px + pw - pad - qrS, top + (panelH - qrS) / 2, qrS, qrS);
+        c.drawRRect(RRect.fromRectAndRadius(qrRect, Radius.circular(20 * k)),
+            Paint()..color = Colors.white);
+        QrService.draw(c, qrRect.deflate(10 * k), d.lat, d.lon);
+      } else if (tpl == 7) {
+        // Classic Plus: map flush full-height left, panel right.
+        final mapW = hasMap ? min(300 * k * mapScale, pw * 0.36) : 0.0;
+        final innerW = pw - mapW - 2 * pad;
+        final titleP = s.showAddress
+            ? tp('$title$flagT', 34 * k, bold: true, maxW: innerW, maxLines: 2)
+            : null;
+        final ls = lines(note: true);
+        final panelH = 2 * pad + (titleP?.height ?? 0) + linesH(ls, innerW);
+        final top = topFor(panelH);
+        panelRect(Rect.fromLTWH(px, top, pw, panelH));
+        if (mapW > 0) {
+          c.save();
+          c.clipRRect(RRect.fromRectAndRadius(
+              Rect.fromLTWH(px, top, pw, panelH),
+              Radius.circular(s.cornerRadius * k)));
+          tileRect(Rect.fromLTWH(px, top, mapW, panelH), radius: 0);
+          c.restore();
+        }
+        final x = px + mapW + pad;
+        var y = top + pad;
+        if (titleP != null) {
+          titleP.paint(c, Offset(x, y));
+          y += titleP.height;
+        }
+        drawLines(ls, x, y, innerW);
+      } else if (tpl == 8) {
+        // Reporting: green Check In badge above the map, info right.
+        final leftW = hasMap ? min(300 * k * mapScale, pw * 0.36) : 0.0;
+        final innerW = pw - 2 * pad - (leftW > 0 ? leftW + gap : 0);
+        final titleP = s.showAddress
+            ? tp('$title$flagT', 34 * k, bold: true, maxW: innerW, maxLines: 2)
+            : null;
+        final ls = lines(note: true);
+        final contentH = (titleP?.height ?? 0) + linesH(ls, innerW);
+        final panelH =
+            max(contentH, leftW > 0 ? min(300 * k, leftW + 58 * k) : 0) +
+                2 * pad;
+        final top = topFor(panelH);
+        panelRect(Rect.fromLTWH(px, top, pw, panelH));
+        if (leftW > 0) {
+          final badgeH = 48 * k;
+          final badge = Rect.fromLTWH(px + pad, top + pad, leftW, badgeH);
+          c.drawRRect(RRect.fromRectAndRadius(badge, Radius.circular(12 * k)),
+              Paint()..color = const Color(0xFF16A34A));
+          final bp = tp('Check In', 26 * k,
+              bold: true,
+              color: Colors.white,
+              maxW: badge.width - 12 * k,
+              maxLines: 1);
+          bp.paint(
+              c, Offset(badge.center.dx - bp.width / 2, badge.top + 7 * k));
+          tileRect(
+              Rect.fromLTWH(px + pad, top + pad + badgeH + 10 * k, leftW,
+                  panelH - 2 * pad - badgeH - 10 * k),
+              radius: 14);
+        }
+        final x = px + pad + (leftW > 0 ? leftW + gap : 0);
+        var y = top + pad;
+        if (titleP != null) {
+          titleP.paint(c, Offset(x, y));
+          y += titleP.height;
+        }
+        drawLines(ls, x, y, innerW);
+      } else {
+        // 9 Navigation Compass: dial panel left, full data panel right.
+        final leftW = min(336 * k, pw * 0.42);
+        final rightX = px + leftW + gap;
+        final rightW = pw - leftW - gap;
+        final innerW = rightW - 2 * pad;
+        final titleP = s.showAddress
+            ? tp('$title$flagT', 30 * k, bold: true, maxW: innerW, maxLines: 2)
+            : null;
+        final ls = lines(plus: true, author: true);
+        final grid = <(IconData, String)>[
+          if (s.showAltitude) (Icons.terrain, '${d.alt.round()} m'),
+          if (s.showWeather && d.temp != null)
+            (Icons.thermostat, '${d.temp!.toStringAsFixed(2)}° C'),
+          if (s.showSensor)
+            (Icons.attraction, '${d.mag.toStringAsFixed(2)} µT'),
+          if (s.showWeather && d.wind != null)
+            (Icons.air, '${d.wind!.toStringAsFixed(2)} km/h'),
+          if (s.showWeather && d.hum != null)
+            (Icons.water_drop, '${d.hum!.round()}%'),
+          if (s.showWeather && d.pres != null)
+            (Icons.speed, '${d.pres!.round()} hpa'),
+          if (s.showAccuracy) (Icons.my_location, '${d.acc.round()} m'),
+        ];
+        final gridRows = grid.isEmpty ? 0 : (grid.length / 4).ceil();
+        final extraLines = (s.showCompass ? 1 : 0) + (d.aqi != null ? 1 : 0);
+        final rightH = 2 * pad +
+            (titleP?.height ?? 0) +
+            linesH(ls, innerW, size: 23 * k) +
+            extraLines * 32 * k +
+            gridRows * 40 * k +
+            (gridRows > 0 ? 8 * k : 0);
+        final dialD = leftW - 2 * pad;
+        final leftH = 2 * pad + dialD + 14 * k + 52 * k;
+        final panelH = max(rightH, leftH);
+        final top = topFor(panelH);
+
+        // Left: compass dial + facing pill.
+        panelRect(Rect.fromLTWH(px, top, leftW, panelH));
+        final center = Offset(px + leftW / 2, top + pad + dialD / 2);
+        final radius = dialD / 2;
+        final tickPaint = Paint()
+          ..color = textColor.withValues(alpha: 0.85)
+          ..strokeWidth = 2 * k;
+        c.drawCircle(
+            center,
+            radius,
+            Paint()
+              ..color = textColor.withValues(alpha: 0.5)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.5 * k);
+        for (var deg = 0; deg < 360; deg += 10) {
+          final a = (deg - d.heading - 90) * pi / 180;
+          final len = deg % 30 == 0 ? 16 * k : 9 * k;
+          c.drawLine(
+              center + Offset(cos(a), sin(a)) * (radius - len),
+              center + Offset(cos(a), sin(a)) * radius,
+              deg == 0
+                  ? (Paint()
+                    ..color = Colors.red
+                    ..strokeWidth = 3 * k)
+                  : tickPaint);
+        }
+        for (var deg = 0; deg < 360; deg += 30) {
+          final label = switch (deg) {
+            0 => 'N',
+            90 => 'E',
+            180 => 'S',
+            270 => 'W',
+            _ => '$deg',
+          };
+          final a = (deg - d.heading - 90) * pi / 180;
+          final lp = tp(label, (deg % 90 == 0 ? 30 : 20) * k,
+              bold: deg % 90 == 0, color: deg == 0 ? Colors.red : textColor);
+          final pos = center + Offset(cos(a), sin(a)) * (radius - 42 * k);
+          lp.paint(c, pos - Offset(lp.width / 2, lp.height / 2));
+        }
+        // Fixed marker at the top of the dial.
+        c.drawLine(
+            center + Offset(0, -radius - 8 * k),
+            center + Offset(0, -radius + 10 * k),
+            Paint()
+              ..color = accent
+              ..strokeWidth = 4 * k);
+        final centerP = tp(
+            '${d.heading.round()}° ${compassShort(d.heading)}', 30 * k,
+            bold: true);
+        centerP.paint(
+            c, center - Offset(centerP.width / 2, centerP.height / 2));
+        final facing = compassName(d.heading)
+            .replaceAll('Northwest', 'North West')
+            .replaceAll('Northeast', 'North East')
+            .replaceAll('Southwest', 'South West')
+            .replaceAll('Southeast', 'South East');
+        final pill = Rect.fromLTWH(
+            px + pad, top + panelH - pad - 52 * k, leftW - 2 * pad, 52 * k);
+        c.drawRRect(RRect.fromRectAndRadius(pill, Radius.circular(14 * k)),
+            Paint()..color = const Color(0xFF6B7280));
+        final pillP = tp('Facing $facing', 25 * k,
+            bold: true,
+            color: Colors.white,
+            maxW: pill.width - 16 * k,
+            maxLines: 1);
+        pillP.paint(
+            c, Offset(pill.center.dx - pillP.width / 2, pill.top + 10 * k));
+
+        // Right: data panel.
+        panelRect(Rect.fromLTWH(rightX, top, rightW, panelH));
+        final x = rightX + pad;
+        var y = top + pad;
+        if (titleP != null) {
+          titleP.paint(c, Offset(x, y));
+          y += titleP.height;
+        }
+        y = drawLines(ls, x, y, innerW, size: 23 * k);
+        if (s.showCompass) {
+          text('Azimuth/Bearing : ${d.heading.toStringAsFixed(2)}°',
+              Offset(x, y), 23 * k,
+              maxW: innerW, maxLines: 1);
+          y += 32 * k;
+        }
+        if (d.aqi != null) {
+          final aqi = d.aqi!;
+          final dot = aqi <= 50
+              ? const Color(0xFF22C55E)
+              : aqi <= 100
+                  ? const Color(0xFFEAB308)
+                  : aqi <= 150
+                      ? const Color(0xFFF97316)
+                      : aqi <= 200
+                          ? const Color(0xFFEF4444)
+                          : aqi <= 300
+                              ? const Color(0xFFA855F7)
+                              : const Color(0xFF881337);
+          final pre = tp('AQI: ', 23 * k);
+          pre.paint(c, Offset(x, y));
+          c.drawCircle(Offset(x + pre.width + 13 * k, y + 15 * k), 11 * k,
+              Paint()..color = dot);
+          text('${aqi.round()} (${aqiLabel(aqi)})',
+              Offset(x + pre.width + 32 * k, y), 23 * k,
+              maxW: innerW - pre.width - 32 * k, maxLines: 1);
+          y += 32 * k;
+        }
+        if (grid.isNotEmpty) {
+          y += 8 * k;
+          final colW = innerW / 4;
+          for (var i = 0; i < grid.length; i++) {
+            iconText(grid[i].$1, grid[i].$2,
+                Offset(x + (i % 4) * colW, y + (i ~/ 4) * 40 * k), 22 * k,
+                maxW: colW - 6 * k);
+          }
+        }
+      }
+
+      drawQrOverlay(atTop);
+      drawWatermark(atTop);
+      return _finish(rec, w, h, d, outPath);
+    }
+
+    // Stamp card: rounded panel inset from the photo edges.
+    final panel = RRect.fromRectAndRadius(
+      Rect.fromLTWH(panelX, panelTop, panelW, panelH),
+      Radius.circular(s.cornerRadius * k),
+    );
+    if (s.panelTheme != 4) {
+      c.drawRRect(
+          panel,
+          Paint()
+            ..color = Color(Settings.stampPanelColors[s.panelTheme.clamp(0, 4)])
+                .withValues(alpha: s.opacity));
+    }
+    c.drawRRect(
+        panel,
+        Paint()
+          ..color = accent.withValues(alpha: 0.35)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5 * k);
+
+    void drawTile(double x, double y) {
+      if (tile == null || mapSize <= 0) return;
+      final dst = Rect.fromLTWH(x, y, mapSize, mapSize);
+      c.save();
+      c.clipRRect(RRect.fromRectAndRadius(dst, Radius.circular(16 * k)));
+      c.drawImageRect(
+          tile.$1,
+          Rect.fromLTWH(
+              0, 0, tile.$1.width.toDouble(), tile.$1.height.toDouble()),
+          dst,
+          Paint());
+      // Map attribution (required by the tile providers).
+      final google = s.mapProvider == 2 && s.googleKey.trim().isNotEmpty;
+      final attr = google
+          ? '' // Google draws its own logo/attribution in the image
+          : s.mapType == 1
+              ? 'Esri, Maxar, Earthstar Geographics'
+              : s.mapProvider == 1 && s.cartoKey.trim().isNotEmpty
+                  ? '© OpenStreetMap, © CARTO'
+                  : '© OpenStreetMap';
       if (attr.isNotEmpty) {
         final ap = TextPainter(
           text: TextSpan(
@@ -100,7 +772,9 @@ class StampService {
                   fontSize: 11 * k,
                   backgroundColor: const Color.fromRGBO(0, 0, 0, 0.45))),
           textDirection: TextDirection.ltr,
-        )..layout();
+          maxLines: 1,
+          ellipsis: '…',
+        )..layout(maxWidth: max(mapSize - 8 * k, 8.0));
         ap.paint(c, Offset(dst.left + 4 * k, dst.bottom - ap.height - 3 * k));
       }
       c.restore();
@@ -110,38 +784,28 @@ class StampService {
       c.drawCircle(pin, 6 * k, Paint()..color = Colors.red);
     }
 
-    void drawLogo(double x, double y) {
-      if (logo == null) return;
-      c.drawImageRect(
-          logo,
-          Rect.fromLTWH(0, 0, logo.width.toDouble(), logo.height.toDouble()),
-          Rect.fromLTWH(x, y, logoS, logoS),
-          Paint()..filterQuality = FilterQuality.high);
-    }
+    final innerX = panelX + pad;
+    final innerY = panelTop + pad;
+    drawTile(innerX, innerY);
+    final rowsX = innerX + (tile == null || mapSize == 0 ? 0 : mapSize + gap);
 
-    double rowsX, rowsY;
-    if (landscape) {
-      drawTile(pad, top + pad);
-      drawLogo(w - pad - logoS, top + pad);
-      rowsX = pad + (tile == null ? 0 : mapSize + gap);
-      rowsY = top + pad;
-    } else {
-      // Portrait layout: map + logo header row, stamp rows below, full width.
-      drawTile(pad, top + pad);
-      drawLogo(w - pad - logoS, top + pad);
-      rowsX = pad;
-      rowsY = top + pad + headerH + gap;
-    }
-
-    var y = rowsY;
-    for (var i = 0; i < rows.length; i++) {
+    var y = innerY;
+    // painters may be shorter than rows when the height budget ran out.
+    for (var i = 0; i < painters.length; i++) {
       final iconTp = TextPainter(
         text: TextSpan(
           text: String.fromCharCode(rows[i].$1.codePoint),
           style: TextStyle(
             fontSize: iconS,
             fontFamily: rows[i].$1.fontFamily,
-            color: const Color(0xFF7FE3D0),
+            // Accuracy row icon is colored by GPS quality.
+            color: rows[i].$2.startsWith('Accuracy')
+                ? (d.acc <= 10
+                    ? const Color(0xFF4ADE80)
+                    : d.acc <= 30
+                        ? const Color(0xFFFBBF24)
+                        : const Color(0xFFF87171))
+                : accent,
           ),
         ),
         textDirection: TextDirection.ltr,
@@ -152,19 +816,101 @@ class StampService {
       y += max(painters[i].height, lineH);
     }
 
-    final out = await rec.endRecording().toImage(w.toInt(), h.toInt());
-    final png = (await out.toByteData(format: ui.ImageByteFormat.png))!
-        .buffer
-        .asUint8List();
+    // Right-side chips column.
+    if (chips.isNotEmpty) {
+      final chipX = panelX + panelW - pad - chipW;
+      var chipY = innerY;
+      for (final chip in chips) {
+        final rect = RRect.fromRectAndRadius(
+            Rect.fromLTWH(chipX, chipY, chipW, chipH), Radius.circular(14 * k));
+        c.drawRRect(
+            rect,
+            Paint()
+              ..color = (lightPanel ? Colors.black : Colors.white)
+                  .withValues(alpha: 0.14));
+        final iconTp = TextPainter(
+          text: TextSpan(
+            text: String.fromCharCode(chip.$1.codePoint),
+            style: TextStyle(
+              fontSize: 26 * k,
+              fontFamily: chip.$1.fontFamily,
+              color: accent,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        iconTp.paint(c, Offset(chipX + 10 * k, chipY + (chipH - 26 * k) / 2));
+        final valueTp = TextPainter(
+          text: TextSpan(
+              text: chip.$2,
+              style: TextStyle(
+                  color: textColor,
+                  fontSize: 21 * k,
+                  fontWeight: FontWeight.bold,
+                  height: 1.1)),
+          textDirection: TextDirection.ltr,
+          maxLines: 1,
+          ellipsis: '…',
+        )..layout(maxWidth: max(chipW - 46 * k, 8.0));
+        valueTp.paint(c, Offset(chipX + 44 * k, chipY + 8 * k));
+        final labelTp = TextPainter(
+          text: TextSpan(
+              text: chip.$3,
+              style: TextStyle(
+                  color: subTextColor, fontSize: 15 * k, height: 1.1)),
+          textDirection: TextDirection.ltr,
+          maxLines: 1,
+          ellipsis: '…',
+        )..layout(maxWidth: max(chipW - 46 * k, 8.0));
+        labelTp.paint(
+            c, Offset(chipX + 44 * k, chipY + 8 * k + valueTp.height));
+        chipY += chipH + 10 * k;
+      }
+    }
+
+    // QR code (Google Maps link) under the chips / at panel right.
+    if (qrSize > 0) {
+      final qrX = panelX + panelW - pad - qrSize;
+      final qrY = innerY + (chipsH == 0 ? 0 : chipsH + gap);
+      QrService.draw(c, Rect.fromLTWH(qrX, qrY, qrSize, qrSize), d.lat, d.lon);
+    }
+
+    drawWatermark(stampAtTop);
+
+    return _finish(rec, w, h, d, outPath);
+  }
+
+  static Future<File> _finish(ui.PictureRecorder rec, double w, double h,
+      StampData d, String outPath) async {
+    final out = await rec
+        .endRecording()
+        .toImage(w.round().clamp(1, 100000), h.round().clamp(1, 100000));
+    final pngData = await out.toByteData(format: ui.ImageByteFormat.png);
+    if (pngData == null) throw StateError('Could not encode stamped photo');
+    final png = pngData.buffer.asUint8List();
     final jpg = await FlutterImageCompress.compressWithList(png,
-        minWidth: w.toInt(),
-        minHeight: h.toInt(),
+        minWidth: w.round(),
+        minHeight: h.round(),
         quality: 92,
         format: CompressFormat.jpeg);
     return File(outPath).writeAsBytes(ExifService.embed(jpg, d));
   }
 
-  static Future<ui.Image?> _loadLogo() async {
+  /// Company logo if the user picked one, else the app logo.
+  static Future<ui.Image?> _loadLogo(Settings s) async {
+    if (s.companyLogoPath.isNotEmpty) {
+      try {
+        final f = File(s.companyLogoPath);
+        if (await f.exists()) {
+          return (await (await ui.instantiateImageCodec(await f.readAsBytes(),
+                      targetWidth: 256))
+                  .getNextFrame())
+              .image;
+        }
+      } catch (_) {
+        // Corrupt/unreadable company logo: fall through to the app logo.
+      }
+    }
     try {
       final b = await rootBundle.load('assets/logos/logo.png');
       return (await (await ui.instantiateImageCodec(b.buffer.asUint8List(),
@@ -179,6 +925,7 @@ class StampService {
   /// Mini-map image + fractional pin position inside it (cached).
   /// Provider: 0 OpenStreetMap, 1 Carto Voyager (free key),
   /// 2 Google Static Maps (user's own API key). Missing key = OSM.
+  /// Satellite (mapType 1): Google hybrid, or Esri World Imagery tiles.
   static Future<(ui.Image, double, double)?> _tile(
       double lat, double lon, Settings s) async {
     try {
@@ -188,51 +935,105 @@ class StampService {
           ? s.mapProvider
           : 0;
       final n = (1 << z).toDouble();
-      final xf = (lon + 180) / 360 * n;
-      final lr = lat * pi / 180;
+      final clat = lat.clamp(-85.0511, 85.0511).toDouble();
+      final clon = ((lon + 180) % 360 + 360) % 360 - 180;
+      final xf = (clon + 180) / 360 * n;
+      final lr = clat * pi / 180;
       final yf = (1 - log(tan(lr) + 1 / cos(lr)) / pi) / 2 * n;
-      final x = xf.floor(), y = yf.floor();
-      final key = '$provider/$z/$x/$y';
+      final x = xf.floor().clamp(0, (1 << z) - 1);
+      final y = yf.floor().clamp(0, (1 << z) - 1);
+      // Google maps are centred on the exact coordinates, so they must not
+      // be shared between nearby shots the way a plain tile can.
+      final key = provider == 2
+          ? '$provider/${s.mapType}/$z/${lat.toStringAsFixed(4)},${lon.toStringAsFixed(4)}'
+          : '$provider/${s.mapType}/$z/$x/$y';
       if (_tileCache.containsKey(key)) {
         final t = _tileCache[key];
-        return t == null ? null : (t.$1, t.$2, t.$3);
+        if (t == null) return null;
+        // Recompute the pin for THIS shot; a cached tile may have been
+        // fetched for a different spot inside the same tile.
+        return provider == 2 ? t : (t.$1, xf - x, yf - y);
       }
-      final Uri url;
-      final (double, double) pin;
+      // Offline first: disk-cached tile/image (auto-cached on earlier
+      // use or pre-downloaded in Settings) works with no internet.
+      final layer = OfflineMapService.layerFor(s);
+      Future<(ui.Image, double, double)?> decode(
+          List<int> bytes, (double, double) pin,
+          {bool cache = true}) async {
+        try {
+          final f =
+              await (await ui.instantiateImageCodec(Uint8List.fromList(bytes)))
+                  .getNextFrame();
+          final result = (f.image, pin.$1, pin.$2);
+          // Only z16/Google results go in the memory cache: its pin
+          // recomputation assumes a z16 tile.
+          if (cache) {
+            if (_tileCache.length > 24) _tileCache.clear();
+            _tileCache[key] = result;
+          }
+          return result;
+        } catch (_) {
+          return null;
+        }
+      }
+
       if (provider == 2) {
-        url = Uri.https('maps.googleapis.com', '/maps/api/staticmap', {
+        final cached = await OfflineMapService.readGoogle(lat, lon, s.mapType);
+        if (cached != null) {
+          final hit = await decode(cached, (0.5, 0.5));
+          if (hit != null) return hit;
+        }
+      } else {
+        // Exact z16 tile first, then lower zooms (area downloads of a
+        // big radius top out below z16) with the pin recomputed inside
+        // whichever tile is found.
+        for (var z2 = z; z2 >= OfflineMapService.minZoom; z2--) {
+          final scale = (1 << (z - z2)).toDouble();
+          final xf2 = xf / scale, yf2 = yf / scale;
+          final maxT = (1 << z2) - 1;
+          final x2 = xf2.floor().clamp(0, maxT);
+          final y2 = yf2.floor().clamp(0, maxT);
+          final cached = await OfflineMapService.readTile(layer, z2, x2, y2);
+          if (cached == null) continue;
+          final hit =
+              await decode(cached, (xf2 - x2, yf2 - y2), cache: z2 == z);
+          if (hit != null) return hit;
+          // Corrupt image data: drop it and keep looking / go online.
+          try {
+            await (await OfflineMapService.tileFile(layer, z2, x2, y2))
+                .delete();
+          } catch (_) {}
+        }
+      }
+      // Online fetch (also auto-caches to disk for offline reuse).
+      if (provider == 2) {
+        final url = Uri.https('maps.googleapis.com', '/maps/api/staticmap', {
           'center': '$lat,$lon',
           'zoom': '$z',
           'size': '256x256',
           'scale': '2',
-          'maptype': 'roadmap',
+          'maptype': s.mapType == 1 ? 'hybrid' : 'roadmap',
           'key': s.googleKey.trim(),
         });
-        pin = (0.5, 0.5);
-      } else if (provider == 1) {
-        url = Uri.parse(
-            'https://basemaps.cartocdn.com/rastertiles/voyager/$z/$x/$y.png'
-            '?key=${Uri.encodeQueryComponent(s.cartoKey.trim())}');
-        pin = (xf - x, yf - y);
-      } else {
-        url = Uri.parse('https://tile.openstreetmap.org/$z/$x/$y.png');
-        pin = (xf - x, yf - y);
+        final r = await http.get(url, headers: {
+          'User-Agent': OfflineMapService.userAgent
+        }).timeout(const Duration(seconds: 4));
+        if (r.statusCode != 200) return null; // don't cache failures
+        await OfflineMapService.writeGoogle(lat, lon, s.mapType, r.bodyBytes);
+        return decode(r.bodyBytes, (0.5, 0.5));
       }
-      final r = await http.get(url, headers: {
-        'User-Agent': 'GPSCameraPro/1.5'
-      }).timeout(const Duration(seconds: 4));
-      if (r.statusCode != 200) {
-        _tileCache[key] = null;
-        return null;
-      }
-      final f =
-          await (await ui.instantiateImageCodec(r.bodyBytes)).getNextFrame();
-      final result = (f.image, pin.$1, pin.$2);
-      if (_tileCache.length > 24) _tileCache.clear();
-      _tileCache[key] = result;
-      return result;
+      final bytes = await OfflineMapService.fetchTileBytes(layer, z, x, y,
+          cartoKey: s.cartoKey);
+      if (bytes == null) return null;
+      return decode(bytes, (xf - x, yf - y));
     } catch (_) {
       return null;
     }
   }
+}
+
+/// Short compass point (N, NE, E, ...) for the stamp chips.
+String compassShort(double d) {
+  const n = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  return n[((((d % 360) + 360) % 360) / 45 + 0.5).floor() % 8];
 }

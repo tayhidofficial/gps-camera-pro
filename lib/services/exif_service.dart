@@ -61,7 +61,7 @@ class ExifService {
 
     final ifd0 = <_Entry>[
       _Entry.ascii(0x010E, desc), // ImageDescription
-      _Entry.ascii(0x0131, 'GPS Camera Pro 1.5.0'), // Software
+      _Entry.ascii(0x0131, 'GPS Camera Pro 2.0.0'), // Software
       _Entry.ascii(0x0132, _dt(d.capturedAt)), // DateTime
       if (d.author.isNotEmpty) _Entry.ascii(0x013B, _ascii(d.author)), // Artist
       _Entry.long(0x8769, 0), // ExifIFD pointer (patched below)
@@ -86,10 +86,10 @@ class ExifService {
         utc.second + utc.millisecond / 1000,
       ]), // GPSTimeStamp (UTC)
       _Entry.ascii(0x0010, 'M'), // direction ref: magnetic north
-      _Entry.rationals(0x0011, [d.heading]),
+      _Entry.rationals(0x0011, [(d.heading % 360 + 360) % 360]),
       _Entry.ascii(0x001D,
           '${utc.year.toString().padLeft(4, '0')}:${utc.month.toString().padLeft(2, '0')}:${utc.day.toString().padLeft(2, '0')}'),
-      _Entry.rationals(0x001F, [d.acc]), // GPSHPositioningError (metres)
+      _Entry.rationals(0x001F, [d.acc < 0 ? 0 : d.acc]), // GPSHPositioningError
     ];
 
     // Layout: TIFF header (8) | IFD0 | ExifIFD | GPSIFD | external values.
@@ -151,9 +151,16 @@ class ExifService {
 
   static List<double> _dms(double v) {
     final a = v.abs();
-    final deg = a.floorToDouble();
-    final min = ((a - deg) * 60).floorToDouble();
-    final sec = (a - deg - min / 60) * 3600;
+    var deg = a.floorToDouble();
+    var min = ((a - deg) * 60).floorToDouble();
+    var sec = (a - deg - min / 60) * 3600;
+    if (sec >= 59.99995) {
+      sec = 0;
+      if (++min == 60) {
+        min = 0;
+        deg++;
+      }
+    }
     return [deg, min, sec];
   }
 
@@ -192,7 +199,7 @@ class _Entry {
   factory _Entry.rationals(int tag, List<double> vs) {
     final b = BytesBuilder();
     for (final v in vs) {
-      final num = (v * 10000).round();
+      final num = ((v < 0 ? 0 : v) * 10000).round();
       b.add(ExifService._longBytes(num));
       b.add(ExifService._longBytes(10000));
     }
