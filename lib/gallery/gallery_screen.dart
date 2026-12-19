@@ -283,6 +283,7 @@ class _FullScreenViewerState extends State<FullScreenViewer> {
       PageController(initialPage: widget.initialIndex);
   bool _chrome = true;
   bool _busy = false;
+  bool _viewerZoomed = false;
 
   PhotoRecord get _current => _items[_index];
 
@@ -349,13 +350,24 @@ class _FullScreenViewerState extends State<FullScreenViewer> {
           onTap: () => setState(() => _chrome = !_chrome),
           child: PageView.builder(
             controller: _pages,
+            physics: _viewerZoomed
+                ? const NeverScrollableScrollPhysics()
+                : const PageScrollPhysics(),
             itemCount: _items.length,
             onPageChanged: (i) => setState(() => _index = i),
             itemBuilder: (_, i) {
               final item = _items[i];
               return item.isVideo
                   ? _VideoPlaceholder(onOpen: _openInGallery)
-                  : _ZoomableImage(path: item.path);
+                  : _ZoomableImage(
+                      key: ValueKey(item.path),
+                      path: item.path,
+                      onZoomChanged: (z) {
+                        if (z != _viewerZoomed && mounted) {
+                          setState(() => _viewerZoomed = z);
+                        }
+                      },
+                    );
             },
           ),
         ),
@@ -467,54 +479,103 @@ class _FullScreenViewerState extends State<FullScreenViewer> {
   }
 }
 
-/// Pinch-zoomable photo. Panning is only enabled once zoomed in, so
-/// horizontal swipes at 1x still turn the PageView page.
+/// Pinch-zoomable photo, gallery-style: smooth pinch + pan when
+/// zoomed, double-tap zooms to the tapped point and back. At 1x
+/// horizontal swipes still turn the PageView page.
 class _ZoomableImage extends StatefulWidget {
   final String path;
-  const _ZoomableImage({required this.path});
+  final ValueChanged<bool>? onZoomChanged;
+  const _ZoomableImage({super.key, required this.path, this.onZoomChanged});
 
   @override
   State<_ZoomableImage> createState() => _ZoomableImageState();
 }
 
-class _ZoomableImageState extends State<_ZoomableImage> {
+class _ZoomableImageState extends State<_ZoomableImage>
+    with SingleTickerProviderStateMixin {
   final _transform = TransformationController();
+  late final AnimationController _anim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 260));
+  Animation<Matrix4>? _animMatrix;
   bool _zoomed = false;
+  Offset? _doubleTapPos;
+
+  @override
+  void initState() {
+    super.initState();
+    _transform.addListener(_onTransform);
+    _anim.addListener(() {
+      final m = _animMatrix?.value;
+      if (m != null) _transform.value = m;
+    });
+  }
+
+  void _onTransform() {
+    final zoomed = _transform.value.getMaxScaleOnAxis() > 1.01;
+    if (zoomed != _zoomed) {
+      _zoomed = zoomed;
+      // Notify parent (PageView physics) without rebuilding the
+      // InteractiveViewer mid-gesture — that flip caused jitter.
+      widget.onZoomChanged?.call(zoomed);
+      if (mounted) setState(() {});
+    }
+  }
 
   @override
   void dispose() {
+    _anim.dispose();
+    _transform.removeListener(_onTransform);
     _transform.dispose();
     super.dispose();
   }
 
+  void _doubleTap() {
+    final scale = _transform.value.getMaxScaleOnAxis();
+    final Matrix4 target;
+    if (scale > 1.01) {
+      target = Matrix4.identity();
+    } else {
+      const s = 2.5;
+      final p = _doubleTapPos ?? Offset.zero;
+      // Zoom into the tapped point: keep it fixed on screen.
+      target = Matrix4.identity()
+        ..translate(p.dx * (1 - s), p.dy * (1 - s))
+        ..scale(s);
+    }
+    _animMatrix = Matrix4Tween(begin: _transform.value.clone(), end: target)
+        .animate(CurvedAnimation(parent: _anim, curve: Curves.easeOutCubic));
+    _anim.forward(from: 0);
+  }
+
   @override
   Widget build(BuildContext context) {
-    return InteractiveViewer(
-      transformationController: _transform,
-      minScale: 1,
-      maxScale: 5,
-      panEnabled: _zoomed,
-      onInteractionUpdate: (_) {
-        final zoomed = _transform.value.getMaxScaleOnAxis() > 1.01;
-        if (zoomed != _zoomed) setState(() => _zoomed = zoomed);
-      },
-      onInteractionEnd: (_) {
-        final zoomed = _transform.value.getMaxScaleOnAxis() > 1.01;
-        if (zoomed != _zoomed) setState(() => _zoomed = zoomed);
-      },
-      child: Center(
-        child: Image.file(
-          File(widget.path),
-          fit: BoxFit.contain,
-          errorBuilder: (_, __, ___) => const Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.broken_image_outlined,
-                  color: Colors.white54, size: 64),
-              SizedBox(height: 8),
-              Text('Could not load this image',
-                  style: TextStyle(color: Colors.white70)),
-            ],
+    return GestureDetector(
+      onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
+      onDoubleTap: _doubleTap,
+      child: InteractiveViewer(
+        transformationController: _transform,
+        minScale: 1,
+        maxScale: 6,
+        // Pan only when zoomed (else PageView swipe wins); the
+        // parent also locks page scrolling while zoomed.
+        panEnabled: _zoomed,
+        scaleEnabled: true,
+        boundaryMargin: const EdgeInsets.all(60),
+        scaleFactor: 120,
+        child: Center(
+          child: Image.file(
+            File(widget.path),
+            fit: BoxFit.contain,
+            errorBuilder: (_, __, ___) => const Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.broken_image_outlined,
+                    color: Colors.white54, size: 64),
+                SizedBox(height: 8),
+                Text('Could not load this image',
+                    style: TextStyle(color: Colors.white70)),
+              ],
+            ),
           ),
         ),
       ),
