@@ -1207,7 +1207,8 @@ class _CameraScreenState extends State<CameraScreen>
     _banner?.remove();
     _banner = null;
     final top = MediaQuery.paddingOf(context).top;
-    final entry = OverlayEntry(
+    late final OverlayEntry entry;
+    entry = OverlayEntry(
       builder: (_) => Positioned(
         top: top + 60,
         left: 16,
