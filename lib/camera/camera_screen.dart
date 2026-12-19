@@ -2202,9 +2202,9 @@ class _CameraScreenState extends State<CameraScreen>
                 padding: const EdgeInsets.symmetric(vertical: 5),
                 child: Center(
                   child: SizedBox(
-                    // Compact stock pill: stops sit close to the
-                    // centre circle (~26% / ~74%).
-                    width: min(230.0, MediaQuery.sizeOf(context).width - 48),
+                    // Capsule hugs the stops: ends sit just past
+                    // 0.6 / 2 (~15% / ~85%), like the stock pill.
+                    width: min(202.0, MediaQuery.sizeOf(context).width - 48),
                     height: 68,
                     child: Stack(alignment: Alignment.center, children: [
                       // Glass pill bar.
@@ -2214,9 +2214,12 @@ class _CameraScreenState extends State<CameraScreen>
                           filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
                           child: Container(
                             width: min(
-                                230.0, MediaQuery.sizeOf(context).width - 48),
+                                202.0, MediaQuery.sizeOf(context).width - 48),
                             height: 52,
-                            padding: const EdgeInsets.symmetric(horizontal: 36),
+                            // 6 + half the 48-wide tap box puts the
+                            // label centre ~30px from each end, so
+                            // the capsule ends just past the labels.
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
                             decoration: BoxDecoration(
                               color: Colors.black.withValues(alpha: .12),
                               borderRadius: BorderRadius.circular(22),
