@@ -22,7 +22,7 @@ import 'settings.dart';
 /// allow bulk offline download — their tiles are only auto-cached as
 /// they are used).
 class OfflineMapService {
-  static const userAgent = 'GPSCameraPro/2.0.4';
+  static const userAgent = 'GPSCameraPro/2.0.5';
   static const maxDownloadTiles = 600;
   static const minZoom = 13;
   // Bulk area downloads still top out at z16 (tile-count cap); the
