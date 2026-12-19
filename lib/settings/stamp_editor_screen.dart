@@ -740,6 +740,12 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
             2: 'Top-left',
             3: 'Top-right'
           }, s.stampPosition, (v) => s.stampPosition = v),
+          const ListTile(
+            dense: true,
+            title: Text('Orientation'),
+          ),
+          _chips<int>({0: 'Auto', 1: 'Portrait', 2: 'Landscape'},
+              s.stampOrientation, (v) => s.stampOrientation = v),
         ]),
         _h('Design'),
         _card([
@@ -806,6 +812,11 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
         ]),
         _h('Info fields'),
         _card([
+          _sw('Location data (master)', s.showLocation, (v) {
+            s.showLocation = v;
+            s.showAddress = s.showCoords = s.showPlusCode = v;
+            s.showAltitude = s.showAccuracy = v;
+          }),
           _sw('Address', s.showAddress, (v) => s.showAddress = v),
           _sw('Country flag', s.showFlag, (v) => s.showFlag = v),
           _sw('Coordinates', s.showCoords, (v) => s.showCoords = v),

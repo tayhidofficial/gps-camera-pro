@@ -1,11 +1,9 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../app_info.dart';
-import '../services/device_service.dart';
 import '../services/map_api_service.dart';
 import '../services/offline_map_service.dart';
 import '../services/settings.dart';
@@ -356,6 +354,113 @@ mixin _SettingsUi<T extends StatefulWidget> on State<T> {
       ),
     );
   }
+
+  /// About & Developer, inline on the Settings home page (no separate
+  /// page): version, share, privacy, developer identity and logo links
+  /// (logos only, no URL text).
+  List<Widget> aboutSection() => [
+        h('About & Developer'),
+        actionRow(Icons.info_outline, 'GPS Camera Pro',
+            subtitle:
+                'Free GPS stamp camera — No Ads. Photos and data stay on your device.',
+            trailing: 'v$appVersion'),
+        actionRow(Icons.share_outlined, 'Share App',
+            onTap: () => Share.share(
+                'GPS Camera Pro — free GPS stamp camera for Android, No Ads.\nDownload: $_releaseUrl')),
+        actionRow(Icons.privacy_tip_outlined, 'Privacy Policy',
+            onTap: privacyDialog),
+        glass(
+          Row(children: [
+            Image.asset('assets/logos/developer.png',
+                width: 76, height: 76, fit: BoxFit.contain),
+            const SizedBox(width: 14),
+            const Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Md Tayhid Hasan',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 19,
+                            fontWeight: FontWeight.bold)),
+                    SizedBox(height: 3),
+                    Text('@tayhidofficial',
+                        style: TextStyle(color: _cyan, fontSize: 14.5)),
+                  ]),
+            ),
+          ]),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        ),
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          _logoTile(
+              'GitHub',
+              _circle(
+                  const Color(0xFF1B2836),
+                  Padding(
+                    padding: const EdgeInsets.all(11),
+                    child: Image.asset('assets/logos/github.png',
+                        fit: BoxFit.contain),
+                  ),
+                  border: true),
+              _githubUrl),
+          const SizedBox(width: 10),
+          _logoTile(
+              'LinkedIn',
+              _circle(
+                  const Color(0xFF0A66C2),
+                  const Text('in',
+                      style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 21,
+                          fontWeight: FontWeight.bold))),
+              _linkedinUrl),
+          const SizedBox(width: 10),
+          _logoTile(
+              'ORCID',
+              _circle(
+                  const Color(0xFFA6CE39),
+                  const Text('iD',
+                      style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 19,
+                          fontWeight: FontWeight.bold))),
+              orcidUrl),
+          const SizedBox(width: 10),
+          _logoTile(
+              'Portfolio',
+              _circle(const Color(0xFF0B5FA5),
+                  const Icon(Icons.language, color: Colors.white, size: 26)),
+              websiteUrl),
+        ]),
+      ];
+
+  /// Logo tile: logo in a circle, label under it, no URL text shown.
+  Widget _logoTile(String label, Widget circle, String url) => Expanded(
+        child: glass(
+          Column(children: [
+            circle,
+            const SizedBox(height: 8),
+            Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: 12.5)),
+          ]),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 14),
+          onTap: () => openLink(url),
+        ),
+      );
+
+  Widget _circle(Color color, Widget child, {bool border = false}) => Container(
+        width: 54,
+        height: 54,
+        decoration: BoxDecoration(
+          color: color,
+          shape: BoxShape.circle,
+          border: border ? Border.all(color: _glassBorder) : null,
+        ),
+        alignment: Alignment.center,
+        child: child,
+      );
 }
 
 /// Settings home: category tiles, each opening its own page.
@@ -407,23 +512,35 @@ class _SettingsScreenState extends State<SettingsScreen> with _SettingsUi {
   @override
   Widget build(BuildContext context) => shell('Settings', [
         const SizedBox(height: 8),
+        _category(Icons.photo_camera_outlined, 'Camera',
+            'Quality, shutter, haptic, actions', const _CameraSettingsPage()),
+        _category(Icons.palette_outlined, 'Theme & Customize',
+            'App theme, stamp editor', const _CustomizeSettingsPage()),
         _category(
-            Icons.photo_camera_outlined,
-            'Camera',
-            'Quality, grid, shutter, actions, interval',
-            const _CameraSettingsPage()),
-        _category(
-            Icons.palette_outlined,
-            'Theme & Customize',
-            'Theme, stamp editor, fields, design, author',
-            const _CustomizeSettingsPage()),
-        _category(Icons.map_outlined, 'Map & API',
-            'Map provider, API keys, offline maps', const _MapSettingsPage()),
-        _category(Icons.gps_fixed, 'GPS', 'Accuracy, coordinates, address',
+            Icons.map_outlined,
+            'Map & API',
+            'Map type, provider, API keys, offline maps',
+            const _MapSettingsPage()),
+        _category(Icons.gps_fixed, 'GPS', 'Accuracy, update interval, address',
             const _GpsSettingsPage()),
-        _category(Icons.info_outline, 'About & Developer',
-            'Version, share, privacy, developer', const _AboutSettingsPage()),
+        ...aboutSection(),
       ]);
+}
+
+/// About & Developer as its own page (opened by tapping the app logo
+/// on the camera screen). Reuses the exact section shown inline on the
+/// Settings home page — one implementation, two entry points.
+class AboutDeveloperPage extends StatefulWidget {
+  const AboutDeveloperPage({super.key});
+  @override
+  State<AboutDeveloperPage> createState() => _AboutDeveloperPageState();
+}
+
+class _AboutDeveloperPageState extends State<AboutDeveloperPage>
+    with _SettingsUi {
+  @override
+  Widget build(BuildContext context) =>
+      shell('About & Developer', aboutSection());
 }
 
 class _CameraSettingsPage extends StatefulWidget {
@@ -441,7 +558,6 @@ class _CameraSettingsPageState extends State<_CameraSettingsPage>
       h('Camera'),
       dd<int>('Photo quality', s.quality, {0: 'High', 1: 'Very high', 2: 'Max'},
           (v) => s.quality = v),
-      sw('Grid', s.grid, (v) => s.grid = v),
       sw('Shutter sound', s.shutterSound, (v) => s.shutterSound = v),
       sw('Haptic feedback', s.haptic, (v) => s.haptic = v),
       dd<int>(
@@ -451,20 +567,6 @@ class _CameraSettingsPageState extends State<_CameraSettingsPage>
           (v) => s.volumeAction = v),
       dd<int>('Screen tap action', s.tapAction,
           {0: 'Focus', 1: 'Capture photo'}, (v) => s.tapAction = v),
-      dd<int>('Aspect ratio', s.aspectRatio,
-          {0: '1:1', 1: '4:3', 2: '16:9', 3: 'Full'}, (v) => s.aspectRatio = v),
-      dd<int>(
-          'Interval shooting',
-          s.intervalSec,
-          {
-            0: 'Off',
-            3: 'Every 3 s',
-            5: 'Every 5 s',
-            10: 'Every 10 s',
-            30: 'Every 30 s',
-            60: 'Every 60 s'
-          },
-          (v) => s.intervalSec = v),
     ]);
   }
 }
@@ -477,25 +579,6 @@ class _CustomizeSettingsPage extends StatefulWidget {
 
 class _CustomizeSettingsPageState extends State<_CustomizeSettingsPage>
     with _SettingsUi {
-  Widget _slider(String label, String value, double v, double min, double max,
-          void Function(double) f) =>
-      glass(
-        Column(children: [
-          Row(children: [
-            Expanded(
-                child: Text(label,
-                    style: const TextStyle(color: Colors.white, fontSize: 16))),
-            Text(value, style: const TextStyle(color: _value, fontSize: 15)),
-          ]),
-          Slider(
-              value: v.clamp(min, max),
-              min: min,
-              max: max,
-              onChanged: (x) => setState(() => f(x))),
-        ]),
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-      );
-
   @override
   Widget build(BuildContext context) {
     final s = settings;
@@ -543,100 +626,6 @@ class _CustomizeSettingsPageState extends State<_CustomizeSettingsPage>
             MaterialPageRoute(builder: (_) => const StampEditorScreen()));
         if (mounted) setState(() {});
       }),
-      h('Stamp fields'),
-      sw('Mini map', s.showMap, (v) => s.showMap = v),
-      sw('Location data', s.showLocation, (v) {
-        s.showLocation = v;
-        s.showAddress = s.showCoords = v;
-        s.showAltitude = s.showAccuracy = s.showPlusCode = v;
-      }),
-      sw('Compass', s.showCompass, (v) => s.showCompass = v),
-      sw('Weather', s.showWeather, (v) => s.showWeather = v),
-      sw('Sensor data', s.showSensor, (v) => s.showSensor = v),
-      sw('Logo', s.showLogo, (v) => s.showLogo = v),
-      sw('QR code (Google Maps link)', s.showQr, (v) => s.showQr = v),
-      sw('Author', s.showAuthor, (v) => s.showAuthor = v),
-      sw('Note', s.showNote, (v) => s.showNote = v),
-      h('Author & note'),
-      field('Author name', s.author, (v) => s.author = v),
-      field('Note', s.note, (v) => s.note = v),
-      h('Stamp design'),
-      dd<int>(
-          'Stamp template',
-          s.stampTemplate,
-          {
-            0: 'Classic',
-            1: 'Compact',
-            2: 'Pro',
-            3: 'Minimal',
-            4: 'Advance',
-            5: 'DateTime',
-            6: 'Scan Location',
-            7: 'Classic Plus',
-            8: 'Reporting',
-            9: 'Navigation Compass'
-          },
-          (v) => s.stampTemplate = v),
-      dd<int>(
-          'Stamp position',
-          s.stampPosition,
-          {0: 'Bottom-left', 1: 'Bottom-right', 2: 'Top-left', 3: 'Top-right'},
-          (v) => s.stampPosition = v),
-      dd<int>(
-          'Stamp orientation',
-          s.stampOrientation,
-          {0: 'Auto', 1: 'Portrait', 2: 'Landscape'},
-          (v) => s.stampOrientation = v),
-      glass(
-        Row(children: [
-          if (s.companyLogoPath.isNotEmpty &&
-              File(s.companyLogoPath).existsSync())
-            ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: Image.file(File(s.companyLogoPath),
-                  width: 40, height: 40, fit: BoxFit.contain),
-            )
-          else
-            const Icon(Icons.business_outlined, color: _cyan, size: 24),
-          const SizedBox(width: 14),
-          Expanded(
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              const Text('Company logo',
-                  style: TextStyle(color: Colors.white, fontSize: 16)),
-              Text(
-                  s.companyLogoPath.isEmpty
-                      ? 'Shown on the stamp instead of the app logo'
-                      : 'Custom logo is used on the stamp',
-                  style: const TextStyle(color: _muted, fontSize: 13)),
-            ]),
-          ),
-          if (s.companyLogoPath.isNotEmpty)
-            IconButton(
-              visualDensity: VisualDensity.compact,
-              icon: const Icon(Icons.delete_outline, color: Color(0xFFF87171)),
-              tooltip: 'Remove company logo',
-              onPressed: () => setState(() => s.companyLogoPath = ''),
-            ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                visualDensity: VisualDensity.compact),
-            onPressed: () async {
-              final path = await DeviceService.pickImage();
-              if (path != null && mounted) {
-                setState(() => s.companyLogoPath = path);
-              }
-            },
-            child: Text(s.companyLogoPath.isEmpty ? 'Upload' : 'Change'),
-          ),
-        ]),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      ),
-      _slider('Font size', '${s.fontSize.toStringAsFixed(1)}x', s.fontSize, 0.6,
-          1.6, (v) => s.fontSize = v),
-      _slider('Background opacity', '${(s.opacity * 100).round()}%', s.opacity,
-          0.1, 1.0, (v) => s.opacity = v),
     ]);
   }
 }
@@ -692,131 +681,12 @@ class _GpsSettingsPageState extends State<_GpsSettingsPage> with _SettingsUi {
           {0: 'Best', 1: 'High', 2: 'Balanced'}, (v) => s.gpsAccuracy = v),
       dd<int>('Update interval', s.gpsInterval,
           {1: '1 s', 2: '2 s', 5: '5 s', 10: '10 s'}, (v) => s.gpsInterval = v),
-      dd<int>('Coordinate format', s.coordFormat, {0: 'Decimal', 1: 'DMS'},
-          (v) => s.coordFormat = v),
       h('Address'),
       dd<int>('Address mode', s.addressMode,
           {0: 'Auto detect (GPS)', 1: 'Manual'}, (v) => s.addressMode = v),
       if (s.addressMode == 1)
         field('Manual address', s.manualAddress, (v) => s.manualAddress = v,
             hint: 'e.g. House 12, Road 5, Dhaka'),
-    ]);
-  }
-}
-
-class _AboutSettingsPage extends StatefulWidget {
-  const _AboutSettingsPage();
-  @override
-  State<_AboutSettingsPage> createState() => _AboutSettingsPageState();
-}
-
-class _AboutSettingsPageState extends State<_AboutSettingsPage>
-    with _SettingsUi {
-  /// Logo tile: logo in a circle, label under it, no URL text shown.
-  Widget _logoTile(String label, Widget circle, String url) => Expanded(
-        child: glass(
-          Column(children: [
-            circle,
-            const SizedBox(height: 8),
-            Text(label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white, fontSize: 12.5)),
-          ]),
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 14),
-          onTap: () => openLink(url),
-        ),
-      );
-
-  Widget _circle(Color color, Widget child, {bool border = false}) => Container(
-        width: 54,
-        height: 54,
-        decoration: BoxDecoration(
-          color: color,
-          shape: BoxShape.circle,
-          border: border ? Border.all(color: _glassBorder) : null,
-        ),
-        alignment: Alignment.center,
-        child: child,
-      );
-
-  @override
-  Widget build(BuildContext context) {
-    return shell('About & Developer', [
-      h('About'),
-      actionRow(Icons.info_outline, 'GPS Camera Pro',
-          subtitle:
-              'Free GPS stamp camera — No Ads. Photos and data stay on your device.',
-          trailing: 'v$appVersion'),
-      actionRow(Icons.share_outlined, 'Share App',
-          onTap: () => Share.share(
-              'GPS Camera Pro — free GPS stamp camera for Android, No Ads.\nDownload: $_releaseUrl')),
-      actionRow(Icons.privacy_tip_outlined, 'Privacy Policy',
-          onTap: privacyDialog),
-      actionRow(Icons.verified_outlined, 'App Version', trailing: appVersion),
-      h('Developer'),
-      glass(
-        Row(children: [
-          Image.asset('assets/logos/developer.png',
-              width: 76, height: 76, fit: BoxFit.contain),
-          const SizedBox(width: 14),
-          const Expanded(
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('Md Tayhid Hasan',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 19,
-                      fontWeight: FontWeight.bold)),
-              SizedBox(height: 3),
-              Text('@tayhidofficial',
-                  style: TextStyle(color: _cyan, fontSize: 14.5)),
-            ]),
-          ),
-        ]),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      ),
-      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        _logoTile(
-            'GitHub',
-            _circle(
-                const Color(0xFF1B2836),
-                Padding(
-                  padding: const EdgeInsets.all(11),
-                  child: Image.asset('assets/logos/github.png',
-                      fit: BoxFit.contain),
-                ),
-                border: true),
-            _githubUrl),
-        const SizedBox(width: 10),
-        _logoTile(
-            'LinkedIn',
-            _circle(
-                const Color(0xFF0A66C2),
-                const Text('in',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 21,
-                        fontWeight: FontWeight.bold))),
-            _linkedinUrl),
-        const SizedBox(width: 10),
-        _logoTile(
-            'ORCID',
-            _circle(
-                const Color(0xFFA6CE39),
-                const Text('iD',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 19,
-                        fontWeight: FontWeight.bold))),
-            orcidUrl),
-        const SizedBox(width: 10),
-        _logoTile(
-            'Portfolio',
-            _circle(const Color(0xFF0B5FA5),
-                const Icon(Icons.language, color: Colors.white, size: 26)),
-            websiteUrl),
-      ]),
     ]);
   }
 }
