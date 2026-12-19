@@ -19,8 +19,7 @@ import '../services/settings.dart';
 import '../services/stamp_service.dart';
 import '../services/store.dart';
 import '../settings/settings_screen.dart';
-import '../settings/stamp_editor_screen.dart';
-import '../utils/helpers.dart';
+import 'live_stamp_preview.dart';
 
 enum _Loc { checking, ok, denied, deniedForever, serviceOff }
 
@@ -70,7 +69,8 @@ class _CameraScreenState extends State<CameraScreen>
   _Loc _loc = _Loc.checking;
   String? _lastThumb;
   Offset? _tapPos;
-  Size? _tapSize;
+  Offset? _focusReticle; // in viewport coordinates
+  Timer? _reticleTimer, _dialHideTimer, _clockTimer;
   Future<void> _queue = Future.value();
   Timer? _recTimer;
   OverlayEntry? _banner;
@@ -87,6 +87,12 @@ class _CameraScreenState extends State<CameraScreen>
       if (call.method == 'volumeKey') _onVolumeKey(call.arguments == 'up');
     });
     _syncVolumeMode();
+    // Stamp editor / settings changes repaint the live stamp preview.
+    settings.addListener(_onSettingsChanged);
+    // Keep the stamp clock (and date) live, once a second.
+    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && !_videoMode) setState(() {});
+    });
     // Seed from the last known position so the camera opens GPS-ready
     // (instant shutter + live chip) while a fresh fix streams in.
     try {
@@ -121,7 +127,7 @@ class _CameraScreenState extends State<CameraScreen>
     if (settings.volumeAction == 0) {
       _shoot();
     } else if (settings.volumeAction == 2) {
-      _setZoom(_zoom + (up ? 0.25 : -0.25));
+      _setEffectiveZoom(_effectiveZoom + (up ? 0.25 : -0.25));
     }
   }
 
@@ -253,6 +259,50 @@ class _CameraScreenState extends State<CameraScreen>
     _ctrl?.setZoomLevel(v).catchError((_) {});
   }
 
+  void _onSettingsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  bool get _panelOpen => _quickOpen || _proMode;
+
+  /// Zoom as the user sees it: the ultrawide lens is 0.6x.
+  double get _effectiveZoom => _onUltra ? 0.6 : _zoom;
+  double get _dialMinZoom => (_ultraIdx >= 0 && !_onFront) ? 0.6 : _minZoom;
+  double get _dialMaxZoom => max(_maxZoom, _dialMinZoom * 1.01);
+
+  /// Set zoom on the effective (0.6x..max) scale, switching between the
+  /// ultrawide and main lens when crossing ~0.85x.
+  void _setEffectiveZoom(double z) {
+    if (_recording) return;
+    final v = z.clamp(_dialMinZoom, _dialMaxZoom).toDouble();
+    if (_ultraIdx >= 0 && !_onFront) {
+      if (!_onUltra && v < 0.85) {
+        _idx = _ultraIdx;
+        _start(resetZoom: true);
+        return;
+      }
+      if (_onUltra && v >= 0.9) {
+        _idx = _mainBackIdx;
+        _start(zoom: max(v, 1.0));
+        return;
+      }
+      if (_onUltra) return; // ultrawide is fixed-focus wide
+    }
+    _setZoom(v);
+  }
+
+  void _showDial() {
+    _dialHideTimer?.cancel();
+    if (!_dialActive && mounted) setState(() => _dialActive = true);
+  }
+
+  void _scheduleDialHide() {
+    _dialHideTimer?.cancel();
+    _dialHideTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted && _dialActive) setState(() => _dialActive = false);
+    });
+  }
+
   void _setExposure(double v) {
     if (!mounted || _maxExposure < _minExposure) return;
     final val = v.clamp(_minExposure, _maxExposure).toDouble();
@@ -272,7 +322,11 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
-  String get _zoomLabel => _onUltra ? '0.6x' : '${_zoom.toStringAsFixed(1)}x';
+  String get _zoomLabel {
+    final z = _effectiveZoom;
+    final t = z.toStringAsFixed(1);
+    return '${t.endsWith('.0') ? t.substring(0, t.length - 2) : t}x';
+  }
 
   /// Focal stops shown as chips / on the dial: (label, zoom, lens index).
   /// Lens index -1 means "stay on the current lens".
@@ -974,9 +1028,9 @@ class _CameraScreenState extends State<CameraScreen>
     });
   }
 
-  Future<void> _focus(Offset p, Size s) async {
+  /// [o] is already normalized (0..1) in preview coordinates.
+  Future<void> _focus(Offset o) async {
     try {
-      final o = Offset(p.dx / s.width, p.dy / s.height);
       await _ctrl!.setFocusPoint(o);
       await _ctrl!.setExposurePoint(o);
     } catch (_) {}
@@ -993,6 +1047,10 @@ class _CameraScreenState extends State<CameraScreen>
     _compSub?.cancel();
     _magSub?.cancel();
     _bannerTimer?.cancel();
+    _reticleTimer?.cancel();
+    _dialHideTimer?.cancel();
+    _clockTimer?.cancel();
+    settings.removeListener(_onSettingsChanged);
     _banner?.remove();
     _banner = null;
     _ctrl?.dispose();
@@ -1000,15 +1058,20 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   // ---------- UI ----------
-  // Full-screen preview fixed behind every control: top bar, HUD chips,
-  // quick/PRO panel, live-info chip, zoom dial/bar, mode bar and shutter
-  // are all overlays, so opening a panel never resizes the preview.
+  // Stock-camera layout: an aspect-ratio viewport (black bars outside
+  // it) with every control overlaid above/outside. Z-order, back to
+  // front: viewport (preview, grid, live stamp, GPS banner) -> scrims
+  // -> top bar -> HUD chips -> bottom controls (zoom chips, modes,
+  // shutter) -> zoom arc dial -> quick/PRO panel LAST, so the panel
+  // (and its exposure slider) is never covered by anything. The stamp
+  // preview fades out while a panel is open.
   @override
   Widget build(BuildContext context) {
     final c = _ctrl;
     final ready = !_camDenied && c != null && c.value.isInitialized;
     final size = MediaQuery.sizeOf(context);
     final topPad = MediaQuery.paddingOf(context).top;
+    final viewport = _viewportRect(size);
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(fit: StackFit.expand, children: [
@@ -1028,46 +1091,14 @@ class _CameraScreenState extends State<CameraScreen>
         else if (!ready)
           const Center(child: CircularProgressIndicator())
         else ...[
-          _previewCover(c, size),
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapDown: (t) {
-                _tapPos = t.localPosition;
-                _tapSize = size;
-              },
-              onTap: () {
-                if (settings.tapAction == 1) {
-                  _shoot();
-                } else if (_tapPos != null && _tapSize != null) {
-                  _focus(_tapPos!, _tapSize!);
-                }
-              },
-              onScaleStart: (_) => _baseZoom = _zoom,
-              onScaleUpdate: (d) {
-                if (d.pointerCount >= 2) _setZoom(_baseZoom * d.scale);
-              },
-              child: const SizedBox.expand(),
-            ),
-          ),
-          if (settings.grid)
-            Positioned.fill(
-                child:
-                    IgnorePointer(child: CustomPaint(painter: _GridPainter()))),
-          Positioned.fill(
-            child: IgnorePointer(
-              child: AnimatedOpacity(
-                opacity: _shutterFlash ? 0.85 : 0,
-                duration: const Duration(milliseconds: 90),
-                child: const ColoredBox(color: Colors.white),
-              ),
-            ),
-          ),
+          _viewport(c, viewport),
+          // Scrims keep the top/bottom controls readable over bright
+          // scenes (and over the Full-screen viewport).
           Positioned(
             top: 0,
             left: 0,
             right: 0,
-            height: topPad + 120,
+            height: topPad + 104,
             child: const IgnorePointer(
               child: DecoratedBox(
                 decoration: BoxDecoration(
@@ -1084,7 +1115,7 @@ class _CameraScreenState extends State<CameraScreen>
             bottom: 0,
             left: 0,
             right: 0,
-            height: 240,
+            height: 216,
             child: IgnorePointer(
               child: DecoratedBox(
                 decoration: BoxDecoration(
@@ -1104,7 +1135,7 @@ class _CameraScreenState extends State<CameraScreen>
             child: SafeArea(bottom: false, child: _topBar()),
           ),
           Positioned(
-            top: topPad + 56,
+            top: topPad + 54,
             left: 12,
             right: 12,
             child: Wrap(spacing: 6, runSpacing: 6, children: [
@@ -1169,50 +1200,6 @@ class _CameraScreenState extends State<CameraScreen>
                 ),
             ]),
           ),
-          if (_quickOpen || _proMode)
-            Positioned(
-              top: topPad + 96,
-              left: 12,
-              right: 12,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: size.height * 0.54),
-                child: SingleChildScrollView(
-                  child: _proMode ? _proPanel() : _quickPanel(),
-                ),
-              ),
-            ),
-          if (!_dialActive)
-            Positioned(left: 12, right: 12, bottom: 186, child: _liveInfo()),
-          if (_dialActive)
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 178,
-              child: IgnorePointer(
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  Text(_zoomLabel,
-                      style: const TextStyle(
-                          color: Colors.amber,
-                          fontSize: 30,
-                          fontWeight: FontWeight.bold,
-                          shadows: [
-                            Shadow(color: Colors.black87, blurRadius: 8)
-                          ])),
-                  const SizedBox(height: 2),
-                  SizedBox(
-                    width: 300,
-                    height: 64,
-                    child: CustomPaint(
-                        painter: _ZoomDialPainter(
-                      zoom: _onUltra ? 0.6 : _zoom,
-                      minZoom: _ultraIdx >= 0 && !_onFront ? 0.6 : _minZoom,
-                      maxZoom: max(_maxZoom, 2.0),
-                      stops: [for (final st in _stops) st.$2],
-                    )),
-                  ),
-                ]),
-              ),
-            ),
           if (_countdown > 0)
             Center(
               child: Text('$_countdown',
@@ -1236,25 +1223,346 @@ class _CameraScreenState extends State<CameraScreen>
               ]),
             ),
           ),
+          // Zoom arc dial + center readout, above the bottom controls.
+          if (_dialActive)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: Center(
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    child: Text(_zoomLabel,
+                        style: const TextStyle(
+                            color: Colors.amber,
+                            fontSize: 30,
+                            fontWeight: FontWeight.bold)),
+                  ),
+                ),
+              ),
+            ),
+          _zoomDial(size),
+          // Quick / PRO panel painted FRONT (last in the Stack).
+          if (_panelOpen)
+            Positioned(
+              top: topPad + 96,
+              left: 12,
+              right: 12,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: size.height * 0.56),
+                child: SingleChildScrollView(
+                  child: _proMode ? _proPanel() : _quickPanel(),
+                ),
+              ),
+            ),
         ],
       ]),
     );
   }
 
-  /// Preview sized to COVER the whole screen (center-cropped, no side
-  /// bars) at the camera's aspect ratio.
-  Widget _previewCover(CameraController c, Size screen) {
-    final pa = 1 / c.value.aspectRatio; // portrait preview w/h
-    final double w, h;
-    if (screen.width / screen.height > pa) {
-      w = screen.width;
-      h = screen.width / pa;
-    } else {
+  /// The framing rectangle for the chosen aspect ratio, centered on
+  /// screen with black bars outside it. Ratios match the capture crop
+  /// in StampService exactly (portrait: 1:1, 3:4, 9:16, Full; wide
+  /// forms when the screen itself is landscape), so the viewport shows
+  /// precisely what the stamped photo will contain.
+  Rect _viewportRect(Size screen) {
+    if (settings.aspectRatio == 3) return Offset.zero & screen;
+    var ratio = switch (settings.aspectRatio) {
+      0 => 1.0,
+      1 => 3 / 4,
+      _ => 9 / 16,
+    };
+    if (screen.width > screen.height) ratio = 1 / ratio;
+    var w = screen.width;
+    var h = w / ratio;
+    if (h > screen.height) {
       h = screen.height;
-      w = screen.height * pa;
+      w = h * ratio;
     }
-    return Center(
-      child: SizedBox(width: w, height: h, child: CameraPreview(c)),
+    return Rect.fromCenter(
+        center: Offset(screen.width / 2, screen.height / 2),
+        width: w,
+        height: h);
+  }
+
+  /// Preview + grid + live stamp + GPS banner, clipped to [rect].
+  /// The preview COVERS the rect (center-cropped, never stretched);
+  /// tap-focus and pinch are mapped inside the rect, accounting for
+  /// the cover crop so the focus point lands where the finger is.
+  Widget _viewport(CameraController c, Rect rect) {
+    final pa = 1 / c.value.aspectRatio; // portrait preview w/h
+    final double pw, ph;
+    if (rect.width / rect.height > pa) {
+      pw = rect.width;
+      ph = rect.width / pa;
+    } else {
+      ph = rect.height;
+      pw = rect.height * pa;
+    }
+    final showStamp = !_videoMode && !_recording && _pos != null;
+    final stampData = showStamp ? _liveStampData() : null;
+    return Positioned.fromRect(
+      rect: rect,
+      child: ClipRect(
+        child: Stack(fit: StackFit.expand, children: [
+          Center(
+            child: SizedBox(width: pw, height: ph, child: CameraPreview(c)),
+          ),
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (t) {
+                _tapPos = t.localPosition;
+              },
+              onTap: () {
+                final p = _tapPos;
+                if (p == null) return;
+                if (settings.tapAction == 1) {
+                  _shoot();
+                } else {
+                  // Map rect coords -> preview coords through the
+                  // cover crop (preview is centered, may overflow).
+                  var fx = (p.dx + (pw - rect.width) / 2) / pw;
+                  final fy = (p.dy + (ph - rect.height) / 2) / ph;
+                  if (_onFront) fx = 1 - fx; // mirrored preview
+                  _focus(Offset(fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0)));
+                  _showReticle(p);
+                }
+              },
+              onScaleStart: (_) => _baseZoom = _effectiveZoom,
+              onScaleUpdate: (d) {
+                if (d.pointerCount >= 2) {
+                  _setEffectiveZoom(_baseZoom * d.scale);
+                }
+              },
+              child: const SizedBox.expand(),
+            ),
+          ),
+          if (settings.grid)
+            Positioned.fill(
+                child:
+                    IgnorePointer(child: CustomPaint(painter: _GridPainter()))),
+          if (_focusReticle != null)
+            Positioned(
+              left: _focusReticle!.dx - 34,
+              top: _focusReticle!.dy - 34,
+              child: IgnorePointer(
+                child: Container(
+                  width: 68,
+                  height: 68,
+                  decoration: BoxDecoration(
+                    border: Border.all(color: Colors.amber, width: 1.6),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
+              ),
+            ),
+          // Live stamp preview at its real position/size in the frame;
+          // fades out while the quick/PRO panel is open.
+          if (stampData != null)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: AnimatedOpacity(
+                  opacity: _panelOpen ? 0 : 1,
+                  duration: const Duration(milliseconds: 180),
+                  child: LiveStampPreview(
+                    data: stampData,
+                    settings: settings,
+                    viewport: rect.size,
+                    topInset: _stampTopInset(rect),
+                    bottomInset: _stampBottomInset(rect),
+                  ),
+                ),
+              ),
+            ),
+          if (!_videoMode && (_loc != _Loc.ok || _pos == null))
+            _gpsBanner(rect),
+          Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedOpacity(
+                opacity: _shutterFlash ? 0.85 : 0,
+                duration: const Duration(milliseconds: 90),
+                child: const ColoredBox(color: Colors.white),
+              ),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  /// How far the viewport extends under the top bar/HUD and under
+  /// the bottom controls; the stamp preview is lifted by this much
+  /// so it is never hidden behind them (0 = exact rendered position).
+  double _stampTopInset(Rect rect) {
+    final controlsBottom = MediaQuery.paddingOf(context).top + 92;
+    return max(0.0, controlsBottom - rect.top);
+  }
+
+  double _stampBottomInset(Rect rect) {
+    final mq = MediaQuery.of(context);
+    final controlsTop = mq.size.height - 196 - mq.padding.bottom;
+    return max(0.0, rect.bottom - controlsTop);
+  }
+
+  void _showReticle(Offset p) {
+    setState(() => _focusReticle = p);
+    _reticleTimer?.cancel();
+    _reticleTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _focusReticle = null);
+    });
+  }
+
+  /// Real current data for the live stamp preview, built exactly the
+  /// way a capture snapshot is (same address/weather/elevation/AQI).
+  StampData _liveStampData() {
+    final p = _pos!;
+    return LocationService.build(p,
+        heading: _heading,
+        mag: _mag,
+        address: _displayAddress,
+        wx: _wx,
+        author: settings.author,
+        note: settings.note,
+        country: _country,
+        countryCode: _countryCode,
+        elevation: _elevation ??
+            LocationService.cachedElevation(p.latitude, p.longitude),
+        aqi: _aqi,
+        capturedAt: DateTime.now());
+  }
+
+  /// Small GPS-off / no-fix banner pinned inside the viewport, on the
+  /// end opposite the stamp so it never covers stamp data.
+  Widget _gpsBanner(Rect rect) {
+    String msg = 'Checking location\u2026', label = '';
+    VoidCallback? act;
+    var spinner = true;
+    if (_loc == _Loc.serviceOff) {
+      msg = 'GPS is turned off';
+      label = 'Turn on';
+      act = Geolocator.openLocationSettings;
+      spinner = false;
+    } else if (_loc == _Loc.deniedForever) {
+      msg = 'Location permission is blocked';
+      label = 'Open settings';
+      act = Geolocator.openAppSettings;
+      spinner = false;
+    } else if (_loc == _Loc.denied) {
+      msg = 'Location permission is needed for stamps';
+      label = 'Allow';
+      act = () => _initLocation(ask: true);
+      spinner = false;
+    } else if (_loc == _Loc.ok) {
+      msg = 'Getting GPS fix\u2026';
+    }
+    final stampAtTop = settings.stampPosition >= 2;
+    // Keep clear of the top bar/HUD and the bottom controls when the
+    // viewport reaches the screen edges (Full / 9:16).
+    final mq = MediaQuery.of(context);
+    final topInset = max(10.0, mq.padding.top + 96 - rect.top);
+    final bottomInset = max(10.0, 196 - (mq.size.height - rect.bottom));
+    return Positioned(
+      left: 12,
+      right: 12,
+      top: stampAtTop ? null : topInset,
+      bottom: stampAtTop ? bottomInset : null,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xB35A1414),
+              borderRadius: BorderRadius.circular(14),
+              border:
+                  Border.all(color: Colors.redAccent.withValues(alpha: .45)),
+            ),
+            child: Row(children: [
+              if (spinner)
+                const SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                        strokeWidth: 2, color: Colors.amber))
+              else
+                const Icon(Icons.location_off, color: Colors.white, size: 18),
+              const SizedBox(width: 9),
+              Expanded(
+                  child: Text(msg,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style:
+                          const TextStyle(color: Colors.white, fontSize: 13))),
+              if (act != null)
+                TextButton(
+                    onPressed: act,
+                    style: TextButton.styleFrom(
+                        foregroundColor: Colors.amber,
+                        visualDensity: VisualDensity.compact),
+                    child: Text(label)),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Realme-style zoom arc dial: a big vertical arc that slides in
+  /// from the right edge while zooming (drag/long-press on the zoom
+  /// chips, or drag the arc itself). Stable size, log-scale ticks with
+  /// focal stops, auto-hides shortly after release.
+  Widget _zoomDial(Size screen) {
+    final height = min(screen.height * 0.52, 460.0);
+    return Positioned(
+      right: 0,
+      top: (screen.height - height) / 2,
+      width: 118,
+      height: height,
+      child: IgnorePointer(
+        ignoring: !_dialActive,
+        child: AnimatedSlide(
+          offset: _dialActive ? Offset.zero : const Offset(1.1, 0),
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut,
+          child: AnimatedOpacity(
+            opacity: _dialActive ? 1 : 0,
+            duration: const Duration(milliseconds: 180),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onVerticalDragStart: (_) {
+                _dialHideTimer?.cancel();
+                _showDial();
+              },
+              onVerticalDragUpdate: (d) =>
+                  _setEffectiveZoom(_effectiveZoom * exp(-d.delta.dy * 0.011)),
+              onVerticalDragEnd: (_) => _scheduleDialHide(),
+              onVerticalDragCancel: _scheduleDialHide,
+              onTapDown: (t) {
+                _showDial();
+                // Tap a point on the arc to jump to that zoom
+                // (log scale, top = max, bottom = min).
+                final frac = 1 - (t.localPosition.dy / height).clamp(0.0, 1.0);
+                _setEffectiveZoom(exp(log(_dialMinZoom) +
+                    frac * (log(_dialMaxZoom) - log(_dialMinZoom))));
+                _scheduleDialHide();
+              },
+              child: CustomPaint(
+                painter: _ZoomDialPainter(
+                  zoom: _effectiveZoom,
+                  minZoom: _dialMinZoom,
+                  maxZoom: _dialMaxZoom,
+                  stops: [for (final st in _stops) st.$2],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -1322,20 +1630,18 @@ class _CameraScreenState extends State<CameraScreen>
       );
     }
 
-    // Drag on the zoom control area = smooth exponential zoom dial:
-    // drag right or up to zoom in, left or down to zoom out.
+    // Tap a chip to jump; drag or long-press-drag the zoom area to
+    // bring up the arc dial and zoom smoothly (right/up = in). The
+    // dial stays up briefly after release, then slides away.
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onPanStart: (_) => setState(() => _dialActive = true),
-      onPanEnd: (_) => setState(() => _dialActive = false),
-      onPanCancel: () => setState(() => _dialActive = false),
-      onPanUpdate: (d) {
-        if (_onUltra && d.delta.dx - d.delta.dy > 0) {
-          _goStop(('1x', max(1.0, _minZoom), _mainBackIdx));
-          return;
-        }
-        _setZoom(_zoom * exp((d.delta.dx - d.delta.dy) * 0.008));
-      },
+      onPanStart: (_) => _showDial(),
+      onPanEnd: (_) => _scheduleDialHide(),
+      onPanCancel: _scheduleDialHide,
+      onPanUpdate: (d) => _setEffectiveZoom(
+          _effectiveZoom * exp((d.delta.dx - d.delta.dy) * 0.008)),
+      onLongPressStart: (_) => _showDial(),
+      onLongPressEnd: (_) => _scheduleDialHide(),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
         // Many zoom stops on a narrow screen scale down, not overflow.
@@ -1422,6 +1728,9 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
+  /// Quick panel: aspect ratio + interval only. No stamp items, no
+  /// map type, no exposure (exposure lives in PRO only); flash, grid
+  /// and timer already live in the top bar, so they are not duplicated.
   Widget _quickPanel() {
     void pick(void Function() f) {
       setState(f);
@@ -1456,9 +1765,9 @@ class _CameraScreenState extends State<CameraScreen>
         group('Aspect ratio', Icons.aspect_ratio, [
           _tile('1:1', Icons.crop_square, settings.aspectRatio == 0,
               () => pick(() => settings.aspectRatio = 0)),
-          _tile('4:3', Icons.crop_3_2, settings.aspectRatio == 1,
+          _tile('3:4', Icons.crop_portrait, settings.aspectRatio == 1,
               () => pick(() => settings.aspectRatio = 1)),
-          _tile('16:9', Icons.crop_16_9, settings.aspectRatio == 2,
+          _tile('9:16', Icons.crop_portrait, settings.aspectRatio == 2,
               () => pick(() => settings.aspectRatio = 2)),
           _tile('Full', Icons.fullscreen, settings.aspectRatio == 3,
               () => pick(() => settings.aspectRatio = 3)),
@@ -1482,38 +1791,6 @@ class _CameraScreenState extends State<CameraScreen>
                 _intervalOn,
                 () => setState(_toggleInterval)),
         ]),
-        group('Map', Icons.map_outlined, [
-          _tile('Street', Icons.map, settings.mapType == 0,
-              () => pick(() => settings.mapType = 0)),
-          _tile('Satellite', Icons.satellite_alt, settings.mapType == 1,
-              () => pick(() => settings.mapType = 1)),
-        ]),
-        group('Stamp', Icons.branding_watermark_outlined, [
-          _tile(
-              'Auto',
-              Icons.screen_rotation_alt,
-              settings.stampOrientation == 0,
-              () => pick(() => settings.stampOrientation = 0)),
-          _tile(
-              'Portrait',
-              Icons.stay_current_portrait,
-              settings.stampOrientation == 1,
-              () => pick(() => settings.stampOrientation = 1)),
-          _tile(
-              'Landscape',
-              Icons.stay_current_landscape,
-              settings.stampOrientation == 2,
-              () => pick(() => settings.stampOrientation = 2)),
-          _tile('Customize', Icons.edit_outlined, false, () async {
-            await Navigator.push(context,
-                MaterialPageRoute(builder: (_) => const StampEditorScreen()));
-            if (mounted) setState(() {});
-          }),
-        ]),
-        if (_maxExposure > _minExposure) ...[
-          _sectionLabel('Exposure', Icons.exposure),
-          _exposureSlider(),
-        ],
       ],
     ));
   }
@@ -1674,59 +1951,54 @@ class _CameraScreenState extends State<CameraScreen>
     ));
   }
 
+  /// Stock mode carousel: PRO | VIDEO | PHOTO, active mode amber with
+  /// a dot underneath. PRO opens the manual panel over the preview.
   Widget _modeBar() {
-    Widget mode(String label, bool video) {
-      final active = _videoMode == video;
+    Widget mode(String label, bool active, VoidCallback? onTap) {
       return GestureDetector(
-        onTap: _recording ? null : () => _switchMode(video),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 5),
-          decoration: BoxDecoration(
-            color: active ? Colors.white24 : Colors.transparent,
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: Text(label,
-              style: TextStyle(
-                  color: active ? Colors.amber : Colors.white60,
-                  fontWeight: active ? FontWeight.bold : FontWeight.normal,
-                  fontSize: 13,
-                  letterSpacing: 1.4)),
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text(label,
+                style: TextStyle(
+                    color: active ? Colors.amber : Colors.white70,
+                    fontWeight: active ? FontWeight.bold : FontWeight.w500,
+                    fontSize: 13,
+                    letterSpacing: 1.6,
+                    shadows: const [
+                      Shadow(color: Colors.black87, blurRadius: 6)
+                    ])),
+            const SizedBox(height: 4),
+            Container(
+              width: 5,
+              height: 5,
+              decoration: BoxDecoration(
+                color: active ? Colors.amber : Colors.transparent,
+                shape: BoxShape.circle,
+              ),
+            ),
+          ]),
         ),
       );
     }
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 2, left: 8, right: 8),
-      child: FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-          GestureDetector(
-            onTap: () => setState(() {
-              _proMode = !_proMode;
-              if (_proMode) _quickOpen = false;
-            }),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 180),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-              decoration: BoxDecoration(
-                color: _proMode ? Colors.amber : Colors.white24,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: Text('PRO',
-                  style: TextStyle(
-                      color: _proMode ? Colors.black : Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13,
-                      letterSpacing: 1.4)),
-            ),
-          ),
-          const SizedBox(width: 14),
-          mode('VIDEO', true),
-          const SizedBox(width: 6),
-          mode('PHOTO', false),
-        ]),
-      ),
+      padding: const EdgeInsets.only(top: 2, bottom: 4),
+      child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+        mode(
+            'PRO',
+            _proMode,
+            () => setState(() {
+                  _proMode = !_proMode;
+                  if (_proMode) _quickOpen = false;
+                })),
+        mode('VIDEO', _videoMode && !_proMode,
+            _recording ? null : () => _switchMode(true)),
+        mode('PHOTO', !_videoMode && !_proMode,
+            _recording ? null : () => _switchMode(false)),
+      ]),
     );
   }
 
@@ -1739,16 +2011,28 @@ class _CameraScreenState extends State<CameraScreen>
     return Row(children: [
       Padding(
         padding: const EdgeInsets.only(left: 12, right: 4),
-        child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Image.asset('assets/logos/logo.png', width: 30, height: 30)),
+        // App logo opens About & Developer (same section as Settings).
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => Navigator.push(context,
+              MaterialPageRoute(builder: (_) => const AboutDeveloperPage())),
+          child: Padding(
+            padding: const EdgeInsets.all(6),
+            child: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.asset('assets/logos/logo.png',
+                    width: 30, height: 30)),
+          ),
+        ),
       ),
       const Spacer(),
       IconButton(
           visualDensity: VisualDensity.compact,
           padding: EdgeInsets.zero,
           constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
-          icon: Icon(icon, color: Colors.white),
+          icon: Icon(icon,
+              color: Colors.white,
+              shadows: [Shadow(color: Colors.black87, blurRadius: 6)]),
           onPressed: () async {
             _flash = _flash == FlashMode.off
                 ? FlashMode.auto
@@ -1783,7 +2067,8 @@ class _CameraScreenState extends State<CameraScreen>
           child: Row(mainAxisSize: MainAxisSize.min, children: [
             Icon(Icons.timer_outlined,
                 size: 20,
-                color: settings.timer == 0 ? Colors.white : Colors.amber),
+                color: settings.timer == 0 ? Colors.white : Colors.amber,
+                shadows: [Shadow(color: Colors.black87, blurRadius: 6)]),
             if (settings.timer > 0)
               Text(' ${settings.timer}s',
                   style: const TextStyle(color: Colors.amber)),
@@ -1793,7 +2078,8 @@ class _CameraScreenState extends State<CameraScreen>
           padding: EdgeInsets.zero,
           constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
           icon: Icon(Icons.grid_on,
-              color: settings.grid ? Colors.amber : Colors.white),
+              color: settings.grid ? Colors.amber : Colors.white,
+              shadows: [Shadow(color: Colors.black87, blurRadius: 6)]),
           onPressed: () {
             settings.grid = !settings.grid;
             settings.save();
@@ -1803,8 +2089,9 @@ class _CameraScreenState extends State<CameraScreen>
           visualDensity: VisualDensity.compact,
           padding: EdgeInsets.zero,
           constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
-          icon:
-              Icon(Icons.tune, color: _quickOpen ? Colors.amber : Colors.white),
+          icon: Icon(Icons.tune,
+              color: _quickOpen ? Colors.amber : Colors.white,
+              shadows: [Shadow(color: Colors.black87, blurRadius: 6)]),
           onPressed: () => setState(() {
                 _quickOpen = !_quickOpen;
                 if (_quickOpen) _proMode = false;
@@ -1813,7 +2100,9 @@ class _CameraScreenState extends State<CameraScreen>
           visualDensity: VisualDensity.compact,
           padding: EdgeInsets.zero,
           constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
-          icon: const Icon(Icons.settings, color: Colors.white),
+          icon: const Icon(Icons.settings,
+              color: Colors.white,
+              shadows: [Shadow(color: Colors.black87, blurRadius: 6)]),
           onPressed: () async {
             await Navigator.push(context,
                 MaterialPageRoute(builder: (_) => const SettingsScreen()));
@@ -1827,102 +2116,6 @@ class _CameraScreenState extends State<CameraScreen>
             if (mounted) setState(() {});
           }),
     ]);
-  }
-
-  /// Single clean live-info chip: at most 3 lines, never garbled/overlapping.
-  Widget _liveInfo() {
-    Widget chip(Widget child, {Color? bg}) {
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(14),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-            decoration: BoxDecoration(
-              color: bg ?? const Color(0xA6121216),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: Colors.white.withValues(alpha: .12)),
-            ),
-            child: child,
-          ),
-        ),
-      );
-    }
-
-    if (_loc != _Loc.ok) {
-      String msg = 'Checking location\u2026', label = '';
-      VoidCallback? act;
-      if (_loc == _Loc.serviceOff) {
-        msg = 'GPS is turned off';
-        label = 'Turn on';
-        act = Geolocator.openLocationSettings;
-      } else if (_loc == _Loc.deniedForever) {
-        msg = 'Location permission is blocked';
-        label = 'Open settings';
-        act = Geolocator.openAppSettings;
-      } else if (_loc == _Loc.denied) {
-        msg = 'Location permission is needed for stamps';
-        label = 'Allow';
-        act = () => _initLocation(ask: true);
-      }
-      return chip(
-        Row(children: [
-          const Icon(Icons.location_off, color: Colors.white, size: 18),
-          const SizedBox(width: 8),
-          Expanded(
-              child: Text(msg,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white, fontSize: 13))),
-          if (act != null)
-            TextButton(
-                onPressed: act,
-                style: TextButton.styleFrom(
-                    foregroundColor: Colors.amber,
-                    visualDensity: VisualDensity.compact),
-                child: Text(label)),
-        ]),
-        bg: const Color(0xB35A1414),
-      );
-    }
-    final p = _pos;
-    if (p == null) {
-      return chip(const Row(children: [
-        SizedBox(
-            width: 14,
-            height: 14,
-            child:
-                CircularProgressIndicator(strokeWidth: 2, color: Colors.amber)),
-        SizedBox(width: 10),
-        Text('Getting GPS fix\u2026',
-            style: TextStyle(color: Colors.white, fontSize: 13)),
-      ]));
-    }
-    final w = _wx;
-    final lines = <String>[
-      if (_displayAddress.isNotEmpty) _displayAddress,
-      fmtCoord(p.latitude, p.longitude, settings.coordFormat),
-      [
-        '${compassName(_heading)} ${((_heading + 360) % 360).round()}\u00b0',
-        '\u00b1${p.accuracy.round()} m',
-        'Alt ${(_elevation ?? p.altitude).round()} m',
-        if (w != null) '${w.$1.toStringAsFixed(1)}\u00b0C',
-      ].join('  \u2022  '),
-    ];
-    return chip(Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const Padding(
-        padding: EdgeInsets.only(top: 1),
-        child: Icon(Icons.location_on, color: Colors.amber, size: 17),
-      ),
-      const SizedBox(width: 8),
-      Expanded(
-        child: Text(lines.join('\n'),
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-                color: Colors.white, fontSize: 12.5, height: 1.35)),
-      ),
-    ]));
   }
 
   void _openThumb() => _openInAppGallery();
@@ -1979,50 +2172,62 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
+  /// Shutter row: gallery thumb left, shutter dead-center, flip right,
+  /// each in an equal slot so the shutter never drifts off-center.
   Widget _bottomBar() => Padding(
-        padding: const EdgeInsets.only(bottom: 12),
-        child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-          GestureDetector(
-            onTap: _openThumb,
-            onLongPress: _openInAppGallery,
-            child: Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: Colors.white54, width: 2)),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: _lastThumb == null
-                    ? const Icon(Icons.photo_library, color: Colors.white)
-                    : _lastThumb!.toLowerCase().endsWith('.mp4')
-                        ? Container(
-                            color: Colors.black87,
-                            child: const Icon(Icons.play_circle_fill,
-                                color: Colors.white, size: 28))
-                        : Image.file(File(_lastThumb!),
-                            key: ValueKey(_lastThumb),
-                            fit: BoxFit.cover,
-                            cacheWidth: 120),
+        padding: const EdgeInsets.only(bottom: 14, top: 2),
+        child: Row(children: [
+          Expanded(
+            child: Center(
+              child: GestureDetector(
+                onTap: _openThumb,
+                onLongPress: _openInAppGallery,
+                child: Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.white54, width: 2)),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: _lastThumb == null
+                        ? const Icon(Icons.photo_library, color: Colors.white)
+                        : _lastThumb!.toLowerCase().endsWith('.mp4')
+                            ? Container(
+                                color: Colors.black87,
+                                child: const Icon(Icons.play_circle_fill,
+                                    color: Colors.white, size: 28))
+                            : Image.file(File(_lastThumb!),
+                                key: ValueKey(_lastThumb),
+                                fit: BoxFit.cover,
+                                cacheWidth: 120),
+                  ),
+                ),
               ),
             ),
           ),
           _shutterButton(),
-          IconButton(
-              iconSize: 32,
-              icon: const Icon(Icons.cameraswitch, color: Colors.white),
-              onPressed: _recording
-                  ? null
-                  : () {
-                      if (_cams.length > 1) {
-                        _idx = _onFront
-                            ? _mainBackIdx
-                            : _frontIdx >= 0
-                                ? _frontIdx
-                                : (_idx + 1) % _cams.length;
-                        _start(resetZoom: true);
-                      }
-                    }),
+          Expanded(
+            child: Center(
+              child: IconButton(
+                  iconSize: 32,
+                  icon: const Icon(Icons.cameraswitch,
+                      color: Colors.white,
+                      shadows: [Shadow(color: Colors.black87, blurRadius: 6)]),
+                  onPressed: _recording
+                      ? null
+                      : () {
+                          if (_cams.length > 1) {
+                            _idx = _onFront
+                                ? _mainBackIdx
+                                : _frontIdx >= 0
+                                    ? _frontIdx
+                                    : (_idx + 1) % _cams.length;
+                            _start(resetZoom: true);
+                          }
+                        }),
+            ),
+          ),
         ]),
       );
 }
@@ -2045,7 +2250,10 @@ class _GridPainter extends CustomPainter {
   bool shouldRepaint(_) => false;
 }
 
-/// Arc of focal-length ticks for the zoom dial (log scale, stock style).
+/// Realme-style vertical zoom arc for the right edge: log-scale ticks
+/// along a big arc (bottom = min zoom, top = max), focal stops labeled,
+/// amber indicator at the current zoom. Fixed geometry — the dial
+/// never shrinks or rescales while dragging.
 class _ZoomDialPainter extends CustomPainter {
   final double zoom, minZoom, maxZoom;
   final List<double> stops;
@@ -2064,30 +2272,67 @@ class _ZoomDialPainter extends CustomPainter {
 
   @override
   void paint(Canvas c, Size size) {
-    final center = Offset(size.width / 2, size.height + 90);
-    const radius = 150.0;
+    // Arc center far to the right of the widget, so the visible arc
+    // bulges gently into the screen like the stock dial.
+    final radius = size.height * 0.72;
+    final center = Offset(size.width - 34 + radius, size.height / 2);
+    const sweep = 0.92; // radians each way from horizontal
     Offset at(double t, double r) {
-      final a = pi * (0.75 - 0.5 * t); // 135 deg -> 90 -> 45 across the top
-      return center + Offset(cos(a) * r, -sin(a) * r);
+      final a = pi - sweep + 2 * sweep * t; // bottom (min) -> left -> top (max)
+      return center + Offset(cos(a) * r, sin(a) * r);
     }
 
+    // Soft dark backing so ticks read over bright scenes.
+    final backing = Paint()
+      ..color = Colors.black.withValues(alpha: 0.32)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 44
+      ..strokeCap = StrokeCap.round;
+    c.drawArc(Rect.fromCircle(center: center, radius: radius), pi - sweep,
+        2 * sweep, false, backing);
+
     final tick = Paint()
-      ..color = Colors.white54
-      ..strokeWidth = 2;
-    for (var i = 0; i <= 40; i++) {
-      final t = i / 40;
-      final len = i % 10 == 0 ? 14.0 : 8.0;
-      c.drawLine(at(t, radius), at(t, radius + len), tick);
+      ..color = Colors.white60
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round;
+    for (var i = 0; i <= 60; i++) {
+      final t = i / 60;
+      final len = i % 15 == 0 ? 16.0 : (i % 5 == 0 ? 11.0 : 7.0);
+      c.drawLine(at(t, radius - len / 2), at(t, radius + len / 2), tick);
     }
-    final stopPaint = Paint()..color = Colors.white;
+
+    // Focal stops: dot + label just inside the arc.
     for (final z in stops) {
-      c.drawCircle(at(_t(z), radius + 20), 3, stopPaint);
+      final t = _t(z);
+      c.drawCircle(at(t, radius), 3.5, Paint()..color = Colors.white);
+      final label =
+          z == z.roundToDouble() ? '${z.round()}x' : '${z.toStringAsFixed(1)}x';
+      final tp = TextPainter(
+        text: TextSpan(
+          text: label,
+          style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              shadows: [Shadow(color: Colors.black87, blurRadius: 4)]),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final pos = at(t, radius - 30) - Offset(tp.width / 2, tp.height / 2);
+      tp.paint(c, pos);
     }
-    final cur = at(_t(zoom), radius + 7);
-    c.drawCircle(cur, 7, Paint()..color = Colors.amber);
+
+    // Current zoom: amber tick + dot.
+    final t = _t(zoom);
+    final cur = Paint()
+      ..color = Colors.amber
+      ..strokeWidth = 3.5
+      ..strokeCap = StrokeCap.round;
+    c.drawLine(at(t, radius - 13), at(t, radius + 13), cur);
+    c.drawCircle(at(t, radius), 6, Paint()..color = Colors.amber);
     c.drawCircle(
-        cur,
-        7,
+        at(t, radius),
+        6,
         Paint()
           ..color = Colors.black54
           ..style = PaintingStyle.stroke
