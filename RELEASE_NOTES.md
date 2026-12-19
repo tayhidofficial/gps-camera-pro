@@ -1,3 +1,11 @@
+## GPS Camera Pro v2.0.5
+
+Stock-camera zoom behaviour, matched to the Realme reference.
+
+### Fixed / improved
+
+- **Stock zoom arc** — pinch (two-finger) zoom no longer shows the circular arc; only the small zoom readout chip updates. The large semicircular arc appears only when sliding on the 1x/2x chips: black dome with fine tick marks, focal labels (0.6, 1, 2, 5, 10, 20), current zoom in yellow at the top-center, fixed focal row below, smooth rotation under the finger, and it disappears back to the chips on release.
+
 ## GPS Camera Pro v2.0.4
 
 One-tap updates — the welcome screen now downloads the new version directly.

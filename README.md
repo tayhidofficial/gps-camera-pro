@@ -14,13 +14,13 @@ A free, open-source GPS stamp camera for Android — built for field documentati
 site reporting, research and travel. Proof of place, baked into every shot,
 with the feel of your phone's stock camera.
 
-[![Latest release](https://img.shields.io/badge/release-v2.0.4-blue)](https://github.com/tayhidofficial/gps-camera-pro/releases/tag/v2.0.4)
-[![Download APK](https://img.shields.io/badge/Download-APK-green)](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.4/GPSCameraPro.apk)
+[![Latest release](https://img.shields.io/badge/release-v2.0.5-blue)](https://github.com/tayhidofficial/gps-camera-pro/releases/tag/v2.0.5)
+[![Download APK](https://img.shields.io/badge/Download-APK-green)](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.5/GPSCameraPro.apk)
 [![Landing page](https://img.shields.io/badge/Website-Landing%20page-orange)](https://tayhidofficial.github.io/gps-camera-pro/)
 [![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-lightgrey)](LICENSE.md)
 [![No Ads](https://img.shields.io/badge/No%20Ads-No%20tracking-brightgreen)](#privacy)
 
-### [⬇️ Download GPSCameraPro.apk (v2.0.4)](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.4/GPSCameraPro.apk) · [All releases](https://github.com/tayhidofficial/gps-camera-pro/releases) · [Privacy](PRIVACY.md)
+### [⬇️ Download GPSCameraPro.apk (v2.0.5)](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.5/GPSCameraPro.apk) · [All releases](https://github.com/tayhidofficial/gps-camera-pro/releases) · [Privacy](PRIVACY.md)
 
 **Free • Open Source • No Ads** — no account, no tracking, photos never leave your device.
 
@@ -28,10 +28,11 @@ with the feel of your phone's stock camera.
 
 ---
 
-## ✨ What's new in v2.0.4
+## ✨ What's new in v2.0.5
 
 | | |
 |---|---|
+| 🔍 **Stock zoom arc** | Pinch zoom shows only the readout chip — no arc. Sliding on the 1x/2x chips brings up the big semicircular arc with tick marks, focal labels (0.6–20) and yellow current zoom, just like the stock camera |
 | ⬇️ **Direct update download** | Tapping **Update** on the welcome screen starts downloading the latest APK directly — no release-page detour (release page only as fallback) |
 | 🎛️ **Panels + mode switch** | Tapping VIDEO/PHOTO with a panel open dismisses it and switches mode |
 | 🎬 **First video entry fixed** | No black screen or CameraException entering VIDEO |
@@ -95,7 +96,7 @@ haptic feedback, manual address, and stamp orientation Auto / Portrait / Landsca
 
 ## 📥 Install
 
-1. Download **[GPSCameraPro.apk](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.4/GPSCameraPro.apk)**.
+1. Download **[GPSCameraPro.apk](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.5/GPSCameraPro.apk)**.
 2. Open it and allow **Install unknown apps** if Android asks.
 3. Allow **Camera** and **Location** at start (microphone only for video).
 
