@@ -62,12 +62,10 @@ class _CameraScreenState extends State<CameraScreen>
   final _posN = ValueNotifier<Position?>(null);
   final _recSecN = ValueNotifier<int>(0);
   DateTime? _headingAt;
-  // Bottom zoom-arc geometry (global), for mapping drags that start
-  // on the zoom chips and move onto the arc.
-  Rect _arcRect = Rect.zero;
+  // Bottom zoom-arc geometry (global), for mapping slides that
+  // start on the zoom chips and move onto the arc.
   Offset _arcCenter = Offset.zero;
-  double _arcHalf = 1;
-  Offset _lpLast = Offset.zero;
+  double _arcRadius = 1;
   Size _vpSize = Size.zero;
   int _intervalCount = 0, _intervalNext = 0;
   Timer? _intervalTimer;
@@ -482,11 +480,22 @@ class _CameraScreenState extends State<CameraScreen>
     if (!_dialActive && mounted) setState(() => _dialActive = true);
   }
 
+  /// The arc disappears back to the chips shortly after the finger
+  /// is released (long enough to read the final value, short enough
+  /// that it never sits over the controls).
   void _scheduleDialHide() {
     _dialHideTimer?.cancel();
-    _dialHideTimer = Timer(const Duration(milliseconds: 1200), () {
+    _dialHideTimer = Timer(const Duration(milliseconds: 650), () {
       if (mounted && _dialActive) setState(() => _dialActive = false);
     });
+  }
+
+  /// Hide the arc at once. Pinch zoom never shows it (stock rule:
+  /// two fingers only move the small readout chip), so a pinch that
+  /// starts while the arc is still fading out dismisses it.
+  void _hideDialNow() {
+    _dialHideTimer?.cancel();
+    if (_dialActive && mounted) setState(() => _dialActive = false);
   }
 
   void _setExposure(double v) {
@@ -1524,9 +1533,10 @@ class _CameraScreenState extends State<CameraScreen>
               ]),
             ),
           ),
-          // Bottom-center zoom arc, above the 1x/2x chips. Always
-          // mounted at a fixed rect (no layout shift); fades/slides
-          // in while zooming and never covers the chips.
+          // Bottom-center semicircular zoom arc. Always mounted at
+          // a fixed rect (no layout shift); it fades/slides in ONLY
+          // while sliding on the zoom chips -- pinch and chip taps
+          // never show it.
           _zoomDial(size, bottomPad),
         ],
       ]),
@@ -1658,15 +1668,15 @@ class _CameraScreenState extends State<CameraScreen>
               },
               onScaleStart: (_) {
                 _baseZoom = _effectiveZoom;
-                _dialHideTimer?.cancel();
               },
               onScaleUpdate: (d) {
                 if (d.pointerCount >= 2) {
-                  _showDial();
+                  // Pinch zoom: NO arc dial, ever. Only the small
+                  // zoom readout chip in the chip row updates.
+                  _hideDialNow();
                   _setEffectiveZoom(_baseZoom * d.scale);
                 }
               },
-              onScaleEnd: (_) => _scheduleDialHide(),
               child: const SizedBox.expand(),
             ),
           ),
@@ -1978,35 +1988,57 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
-  /// Zoom from a global point on the bottom arc (log scale, left =
-  /// min, right = max, apex = geometric middle).
-  double _zoomFromArcPoint(Offset global) {
-    final d = global - _arcCenter;
-    final theta = atan2(d.dx, -d.dy);
-    final t = ((theta + _arcHalf) / (2 * _arcHalf)).clamp(0.0, 1.0).toDouble();
-    return exp(log(_dialMinZoom) + t * (log(_dialMaxZoom) - log(_dialMinZoom)));
+  /// One slide step on the zoom arc / chip row. Relative (delta)
+  /// mapping only, so the zoom never jumps when the finger moves
+  /// from the chips up onto the arc: below the dome, horizontal
+  /// slide distance zooms exponentially (right = in); on the dome,
+  /// the tangential part of the movement rotates the dial, which
+  /// is the same sensitivity at the apex, so crossing onto the arc
+  /// feels continuous.
+  void _arcDragStep(Offset global, Offset delta) {
+    _dialHideTimer?.cancel();
+    final rel = global - _arcCenter;
+    final dist = rel.distance;
+    final double dLog;
+    if (rel.dy <= 8 && dist >= 40 && dist <= _arcRadius + 40) {
+      // On the dome: angular movement around the dome center.
+      final theta = atan2(rel.dx, -rel.dy);
+      final tangential = delta.dx * cos(theta) + delta.dy * sin(theta);
+      dLog = (tangential / dist) / _ZoomArcPainter.anglePerLog;
+    } else {
+      // On / below the chips: plain horizontal slide.
+      dLog = delta.dx * 0.0095;
+    }
+    if (dLog != 0) _setEffectiveZoom(_effectiveZoom * exp(dLog));
   }
 
-  /// Realme-stock zoom arc: a big arc bottom-center, ABOVE the
-  /// 1x/2x chips, with the readout centered above its apex. Always
-  /// mounted at a fixed rect (stable, no layout shift); slides/fades
-  /// in on zoom drag or long-press on the chips (or pinch), drag
-  /// along the arc zooms smoothly (exponential/log scale), and it
-  /// auto-hides ~1.2 s after release. The chips below it are never
-  /// covered and stay tappable.
+  /// Focal values labeled on the arc itself: the chip stops plus
+  /// 20 when the device really reaches it.
+  List<double> get _arcStops => [
+        for (final st in _stops) st.$2,
+        if (_dialMaxZoom >= 19.9) 20.0,
+      ];
+
+  /// Realme-stock zoom arc: a large black semicircle rising from
+  /// bottom-center over the shutter area, fine ticks + focal labels
+  /// rotating under the finger, the current zoom in yellow at the
+  /// top-center, and a fixed focal row below it where the chips
+  /// sit. It appears ONLY while sliding on the 1x/2x chips (or
+  /// dragging the arc itself while it is still up) -- never on
+  /// pinch, never on a chip tap, never on long-press. Always
+  /// mounted at a fixed rect (no layout shift); fades/slides in
+  /// and disappears back to the chips on release.
   Widget _zoomDial(Size screen, double bottomPad) {
-    final width = min(screen.width - 24, 380.0);
-    const height = 168.0;
+    final width = min(screen.width - 20, 396.0);
+    final radius = width / 2 - 4;
+    final height = radius + _ZoomArcPainter.focalRowH;
     final left = (screen.width - width) / 2;
-    // Bottom controls are ~180 tall above the safe-area inset; sit
-    // the arc directly above the zoom chips.
-    final bottom = bottomPad + 186;
-    final radius = width * 0.52;
-    _arcRect =
-        Rect.fromLTWH(left, screen.height - bottom - height, width, height);
-    _arcCenter =
-        Offset(screen.width / 2, _arcRect.top + _ZoomArcPainter.apexY + radius);
-    _arcHalf = asin(((width / 2) - 14) / radius);
+    // The fixed focal row sits where the zoom chips are; the dome
+    // rises above it over the preview / shutter area.
+    final bottom = bottomPad + 124;
+    _arcRadius = radius;
+    _arcCenter = Offset(
+        screen.width / 2, screen.height - bottom - _ZoomArcPainter.focalRowH);
     return Positioned(
       left: left,
       bottom: bottom,
@@ -2015,7 +2047,7 @@ class _CameraScreenState extends State<CameraScreen>
       child: IgnorePointer(
         ignoring: !_dialActive,
         child: AnimatedSlide(
-          offset: _dialActive ? Offset.zero : const Offset(0, 0.16),
+          offset: _dialActive ? Offset.zero : const Offset(0, 0.10),
           duration: const Duration(milliseconds: 220),
           curve: Curves.easeOut,
           child: AnimatedOpacity(
@@ -2023,56 +2055,30 @@ class _CameraScreenState extends State<CameraScreen>
             duration: const Duration(milliseconds: 180),
             child: ValueListenableBuilder<double>(
               valueListenable: _zoomN,
-              builder: (context, z, child) => Stack(children: [
-                Positioned.fill(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapDown: (t) {
-                      _dialHideTimer?.cancel();
-                      _showDial();
-                      _setEffectiveZoom(_zoomFromArcPoint(t.globalPosition));
-                      _scheduleDialHide();
-                    },
-                    onPanStart: (d) {
-                      _dialHideTimer?.cancel();
-                      _showDial();
-                      _setEffectiveZoom(_zoomFromArcPoint(d.globalPosition));
-                    },
-                    onPanUpdate: (d) =>
-                        _setEffectiveZoom(_zoomFromArcPoint(d.globalPosition)),
-                    onPanEnd: (_) => _scheduleDialHide(),
-                    onPanCancel: _scheduleDialHide,
-                    child: CustomPaint(
-                      size: Size(width, height),
-                      painter: _ZoomArcPainter(
-                        zoom: _effectiveZoom,
-                        minZoom: _dialMinZoom,
-                        maxZoom: _dialMaxZoom,
-                        stops: [for (final st in _stops) st.$2],
-                      ),
-                    ),
+              builder: (context, z, child) => GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                // Dragging the arc rotates it under the finger. No
+                // tap-to-jump: position alone never sets the zoom,
+                // so touching the arc cannot make it jump.
+                onPanStart: (_) {
+                  _dialHideTimer?.cancel();
+                  _showDial();
+                },
+                onPanUpdate: (d) => _arcDragStep(d.globalPosition, d.delta),
+                onPanEnd: (_) => _scheduleDialHide(),
+                onPanCancel: _scheduleDialHide,
+                child: CustomPaint(
+                  size: Size(width, height),
+                  painter: _ZoomArcPainter(
+                    zoom: _effectiveZoom,
+                    minZoom: _dialMinZoom,
+                    maxZoom: _dialMaxZoom,
+                    stops: _arcStops,
+                    fixedStops: [for (final st in _stops) st.$2],
+                    label: _zoomLabel,
                   ),
                 ),
-                // Readout centered above the arc apex.
-                Align(
-                  alignment: Alignment.topCenter,
-                  child: IgnorePointer(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 16, vertical: 5),
-                      decoration: BoxDecoration(
-                        color: Colors.black54,
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(_zoomLabel,
-                          style: const TextStyle(
-                              color: Colors.amber,
-                              fontSize: 24,
-                              fontWeight: FontWeight.bold)),
-                    ),
-                  ),
-                ),
-              ]),
+              ),
             ),
           ),
         ),
@@ -2145,59 +2151,58 @@ class _CameraScreenState extends State<CameraScreen>
       );
     }
 
-    // Tap a chip to jump; drag or long-press-drag the zoom area to
-    // bring up the bottom arc and zoom smoothly. Once the finger is
-    // on the arc, position along the arc sets the zoom; below the
-    // arc, drag distance zooms exponentially (right/up = in). The
-    // arc auto-hides ~1.2 s after release.
-    void dragTo(Offset global, Offset delta) {
-      if (_arcRect.inflate(28).contains(global)) {
-        _setEffectiveZoom(_zoomFromArcPoint(global));
-      } else {
-        _setEffectiveZoom(_effectiveZoom * exp((delta.dx - delta.dy) * 0.008));
-      }
-    }
-
+    // Stock rules: tap a chip to jump (no arc flash); slide
+    // horizontally on the chips to bring up the semicircular arc
+    // and zoom smoothly -- that slide is the ONLY way the arc
+    // appears. No long-press arc, no pinch arc. While the arc is
+    // up the chips fade out under its fixed focal row (same place,
+    // no layout shift; the row still receives the slide), and on
+    // release the arc disappears back to the chips.
     return ValueListenableBuilder<double>(
       valueListenable: _zoomN,
       builder: (context, z, child) => GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onPanStart: (_) {
+        onHorizontalDragStart: (_) {
           _dialHideTimer?.cancel();
           _showDial();
         },
-        onPanEnd: (_) => _scheduleDialHide(),
-        onPanCancel: _scheduleDialHide,
-        onPanUpdate: (d) => dragTo(d.globalPosition, d.delta),
-        onLongPressStart: (d) {
-          _dialHideTimer?.cancel();
-          _lpLast = Offset.zero;
-          _showDial();
-        },
-        onLongPressMoveUpdate: (d) {
-          dragTo(d.globalPosition, d.offsetFromOrigin - _lpLast);
-          _lpLast = d.offsetFromOrigin;
-        },
-        onLongPressEnd: (_) => _scheduleDialHide(),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
-          // Many zoom stops on a narrow screen scale down, not overflow.
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-              for (final stop in _stops) ...[
-                chip(stop),
-                const SizedBox(width: 8),
-              ],
-              SizedBox(
-                width: 52,
-                child: Text(_zoomLabel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        color: Colors.amber, fontWeight: FontWeight.bold)),
-              ),
-            ]),
+        onHorizontalDragUpdate: (d) => _arcDragStep(d.globalPosition, d.delta),
+        onHorizontalDragEnd: (_) => _scheduleDialHide(),
+        onHorizontalDragCancel: _scheduleDialHide,
+        child: AnimatedOpacity(
+          opacity: _dialActive ? 0 : 1,
+          duration: const Duration(milliseconds: 160),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+            // Many zoom stops on a narrow screen scale down, not overflow.
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child:
+                  Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                for (final stop in _stops) ...[
+                  chip(stop),
+                  const SizedBox(width: 8),
+                ],
+                // Small live readout chip: this (and the active chip
+                // highlight) is all that moves during pinch zoom.
+                Container(
+                  width: 54,
+                  padding: const EdgeInsets.symmetric(vertical: 5),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(_zoomLabel,
+                      maxLines: 1,
+                      textAlign: TextAlign.center,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          color: Colors.amber,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13)),
+                ),
+              ]),
+            ),
           ),
         ),
       ),
@@ -2825,101 +2830,184 @@ class _GridPainter extends CustomPainter {
   bool shouldRepaint(_) => false;
 }
 
-/// Bottom-center zoom arc painter: log-scale ticks along a big arc
-/// (left = min zoom, right = max, apex = middle), focal stops
-/// labeled inside the arc, amber indicator at the current zoom.
-/// Fixed geometry -- the arc never shrinks or rescales while
-/// dragging, so there is no layout shift.
+/// Realme-stock zoom arc painter: a large black semicircle with
+/// fine ticks and focal labels along its curved edge. The dial
+/// ROTATES under the finger -- tick/label angles are measured from
+/// the current zoom, so the current value always sits at the fixed
+/// yellow indicator at the top-center, lower focals to the left,
+/// higher to the right, scrolling smoothly as the zoom changes
+/// (log scale). Below the dome is the fixed focal row
+/// (0.6  1  2  5  10) in the place of the chips. Fixed geometry:
+/// the dome never shrinks or rescales while sliding.
 class _ZoomArcPainter extends CustomPainter {
   final double zoom, minZoom, maxZoom;
+
+  /// Focal values labeled on the rotating arc (may include 20).
   final List<double> stops;
+
+  /// Focal values in the fixed row below the dome.
+  final List<double> fixedStops;
+
+  /// Current zoom text, e.g. '2.2x', shown yellow at top-center.
+  final String label;
   const _ZoomArcPainter(
       {required this.zoom,
       required this.minZoom,
       required this.maxZoom,
-      required this.stops});
+      required this.stops,
+      required this.fixedStops,
+      required this.label});
 
-  /// Y of the arc apex; the readout pill sits above this.
-  static const double apexY = 42;
+  /// Height of the fixed focal row below the dome diameter.
+  static const double focalRowH = 36;
 
-  double _t(double z) {
-    final lo = log(minZoom), hi = log(max(maxZoom, minZoom * 1.01));
-    return ((log(z.clamp(minZoom, maxZoom)) - lo) / (hi - lo))
-        .clamp(0.0, 1.0)
-        .toDouble();
+  /// Dial rotation per e-fold of zoom. At the apex this matches
+  /// the chip-slide sensitivity, so chip slide and arc drag feel
+  /// like one continuous control.
+  static const double anglePerLog = 0.62;
+
+  static const _yellow = Color(0xFFFFD60A);
+
+  /// Angle of focal value [z] on the rotating dial: 0 (apex) when
+  /// [z] is the current zoom, negative (left) below it, positive
+  /// (right) above it.
+  double _theta(double z) =>
+      anglePerLog * (log(z.clamp(minZoom, maxZoom)) - log(zoom));
+
+  static String _focal(double z) =>
+      z == z.roundToDouble() ? '${z.round()}' : z.toStringAsFixed(1);
+
+  void _text(Canvas c, String text, Offset center, TextStyle style) {
+    final tp = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(c, center - Offset(tp.width / 2, tp.height / 2));
   }
 
   @override
   void paint(Canvas c, Size size) {
-    final radius = size.width * 0.52;
-    final center = Offset(size.width / 2, apexY + radius);
-    final half = asin(((size.width / 2) - 14) / radius);
-    Offset at(double t, double r) {
-      final theta = -half + 2 * half * t; // left (min) -> apex -> right (max)
-      return center + Offset(sin(theta) * r, -cos(theta) * r);
-    }
+    final radius = size.width / 2 - 4;
+    final center = Offset(size.width / 2, radius);
+    Offset at(double theta, double r) =>
+        center + Offset(sin(theta) * r, -cos(theta) * r);
 
-    // Soft dark backing so ticks read over bright scenes.
-    final backing = Paint()
-      ..color = Colors.black.withValues(alpha: 0.34)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 46
-      ..strokeCap = StrokeCap.round;
-    c.drawArc(Rect.fromCircle(center: center, radius: radius), -pi / 2 - half,
-        2 * half, false, backing);
+    // Black semicircular dome.
+    final dome = Path()
+      ..moveTo(center.dx - radius, center.dy)
+      ..arcTo(Rect.fromCircle(center: center, radius: radius), pi, pi, false)
+      ..close();
+    c.drawPath(dome, Paint()..color = Colors.black.withValues(alpha: 0.88));
+    c.drawPath(
+        dome,
+        Paint()
+          ..color = Colors.white.withValues(alpha: 0.14)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1);
 
+    // Fine ticks along the curved edge, rotating with the dial.
+    // One tick every ~4.6% of zoom; longer every 5th / 10th.
+    const step = 0.045;
+    final kMin = (log(minZoom) / step).ceil();
+    final kMax = (log(max(maxZoom, minZoom * 1.01)) / step).floor();
     final tick = Paint()
-      ..color = Colors.white60
-      ..strokeWidth = 2
+      ..color = Colors.white54
+      ..strokeWidth = 1.6
       ..strokeCap = StrokeCap.round;
-    for (var i = 0; i <= 60; i++) {
-      final t = i / 60;
-      final len = i % 15 == 0 ? 16.0 : (i % 5 == 0 ? 11.0 : 7.0);
-      c.drawLine(at(t, radius - len / 2), at(t, radius + len / 2), tick);
+    final majorTick = Paint()
+      ..color = Colors.white
+      ..strokeWidth = 2.2
+      ..strokeCap = StrokeCap.round;
+    for (var k = kMin; k <= kMax; k++) {
+      final theta = anglePerLog * (k * step - log(zoom));
+      if (theta.abs() > 1.50) continue; // past the dome's sides
+      final len = k % 10 == 0 ? 17.0 : (k % 5 == 0 ? 12.0 : 7.0);
+      c.drawLine(at(theta, radius - 5 - len), at(theta, radius - 5),
+          k % 5 == 0 ? majorTick : tick);
     }
 
-    // Focal stops: dot + label just inside the arc.
+    // Focal labels on the arc, upright, just inside the ticks.
     for (final z in stops) {
-      final t = _t(z);
-      c.drawCircle(at(t, radius), 3.5, Paint()..color = Colors.white);
-      final label =
-          z == z.roundToDouble() ? '${z.round()}x' : '${z.toStringAsFixed(1)}x';
-      final tp = TextPainter(
-        text: TextSpan(
+      final theta = _theta(z);
+      if (theta.abs() > 1.38) continue; // scrolled off the dome
+      final near = (log(z) - log(zoom)).abs() < 0.04;
+      _text(
+          c,
+          _focal(z),
+          at(theta, radius - 70),
+          TextStyle(
+              color: near ? _yellow : Colors.white,
+              fontSize: 13,
+              fontWeight: FontWeight.bold));
+    }
+
+    // Fixed yellow indicator at the apex + current zoom in yellow
+    // at the top-center of the arc.
+    c.drawLine(
+        at(0, radius - 18),
+        at(0, radius - 4),
+        Paint()
+          ..color = _yellow
+          ..strokeWidth = 3.5
+          ..strokeCap = StrokeCap.round);
+    // Dark pill behind the readout so rotating ticks never cross
+    // the digits.
+    final tp = TextPainter(
+      text: TextSpan(
           text: label,
           style: const TextStyle(
-              color: Colors.white,
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
-              shadows: [Shadow(color: Colors.black87, blurRadius: 4)]),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      final pos = at(t, radius - 32) - Offset(tp.width / 2, tp.height / 2);
-      tp.paint(c, pos);
-    }
+              color: _yellow, fontSize: 27, fontWeight: FontWeight.bold)),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final labelCenter = Offset(center.dx, 40);
+    c.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromCenter(
+                center: labelCenter,
+                width: tp.width + 26,
+                height: tp.height + 10),
+            const Radius.circular(20)),
+        Paint()..color = Colors.black.withValues(alpha: 0.55));
+    tp.paint(c, labelCenter - Offset(tp.width / 2, tp.height / 2));
 
-    // Current zoom: amber tick + dot.
-    final t = _t(zoom);
-    final cur = Paint()
-      ..color = Colors.amber
-      ..strokeWidth = 3.5
-      ..strokeCap = StrokeCap.round;
-    c.drawLine(at(t, radius - 13), at(t, radius + 13), cur);
-    c.drawCircle(at(t, radius), 6, Paint()..color = Colors.amber);
-    c.drawCircle(
-        at(t, radius),
-        6,
-        Paint()
-          ..color = Colors.black54
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2);
+    // Fixed focal row below the dome, where the chips sit.
+    if (fixedStops.isNotEmpty) {
+      final rowY = radius + focalRowH / 2;
+      final span = min(size.width - 72, fixedStops.length * 62.0);
+      for (var i = 0; i < fixedStops.length; i++) {
+        final z = fixedStops[i];
+        final x = fixedStops.length == 1
+            ? center.dx
+            : center.dx - span / 2 + span * i / (fixedStops.length - 1);
+        final near = (log(z) - log(zoom)).abs() < 0.04;
+        _text(
+            c,
+            _focal(z),
+            Offset(x, rowY),
+            TextStyle(
+                color: near ? _yellow : Colors.white70,
+                fontSize: 14,
+                fontWeight: FontWeight.bold));
+      }
+    }
   }
 
   @override
-  bool shouldRepaint(_ZoomArcPainter old) =>
-      old.zoom != zoom ||
-      old.minZoom != minZoom ||
-      old.maxZoom != maxZoom ||
-      old.stops.length != stops.length;
+  bool shouldRepaint(_ZoomArcPainter old) {
+    if (old.zoom != zoom ||
+        old.minZoom != minZoom ||
+        old.maxZoom != maxZoom ||
+        old.label != label ||
+        old.stops.length != stops.length ||
+        old.fixedStops.length != fixedStops.length) {
+      return true;
+    }
+    for (var i = 0; i < stops.length; i++) {
+      if (old.stops[i] != stops[i]) return true;
+    }
+    for (var i = 0; i < fixedStops.length; i++) {
+      if (old.fixedStops[i] != fixedStops[i]) return true;
+    }
+    return false;
+  }
 }
