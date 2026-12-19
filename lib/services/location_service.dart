@@ -153,7 +153,7 @@ class LocationService {
       });
       final r = await http.get(u, headers: {
         'User-Agent':
-            'GPSCameraPro/2.0.3 (github.com/tayhidofficial/gps-camera-pro)'
+            'GPSCameraPro/2.0.4 (github.com/tayhidofficial/gps-camera-pro)'
       }).timeout(const Duration(seconds: 5));
       if (r.statusCode == 200) {
         final j = jsonDecode(r.body) as Map<String, dynamic>;
