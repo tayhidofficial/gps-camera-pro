@@ -1,5 +1,5 @@
 /// Shared app identity / links, used by the splash screen and Settings.
-const appVersion = '2.0.3';
+const appVersion = '2.0.4';
 const releaseUrl =
     'https://github.com/tayhidofficial/gps-camera-pro/releases/latest';
 const latestReleaseApiUrl =
