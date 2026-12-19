@@ -23,8 +23,12 @@ class _ReleaseInfo {
   final String url;
   final String notes;
   final String? apkSize;
+
+  /// Direct APK asset download URL, so tapping Update starts the
+  /// download immediately instead of opening the release page.
+  final String? apkUrl;
   const _ReleaseInfo(this.version,
-      {required this.url, this.notes = '', this.apkSize});
+      {required this.url, this.notes = '', this.apkSize, this.apkUrl});
 }
 
 /// Startup / welcome screen: branding, update check against the latest
@@ -62,6 +66,7 @@ class _SplashScreenState extends State<SplashScreen>
   bool _precached = false;
   String? _newVersion;
   String? _updateUrl;
+  String? _apkUrl;
   String _releaseNotes = '';
   String? _apkSize;
   bool _navigated = false;
@@ -308,6 +313,7 @@ class _SplashScreenState extends State<SplashScreen>
     } else if (_isNewer(info.version, appVersion)) {
       _newVersion = info.version;
       _updateUrl = info.url;
+      _apkUrl = info.apkUrl;
       _releaseNotes = info.notes;
       _apkSize = info.apkSize;
       _updateState.value = _UpdateState.available;
@@ -352,13 +358,18 @@ class _SplashScreenState extends State<SplashScreen>
       final version = _cleanVersion(j['tag_name']);
       if (version == null) return null;
       String? apkSize;
+      String? apkUrl;
       final assets = j['assets'] is List ? j['assets'] as List : const [];
       for (final a in assets) {
         if (a is! Map) continue;
         final name = a['name'] is String ? a['name'] as String : '';
-        if (name.endsWith('.apk') && a['size'] is num) {
-          final mb = (a['size'] as num) / 1048576;
-          if (mb > 0) apkSize = '${mb.toStringAsFixed(1)} MB';
+        if (name.endsWith('.apk')) {
+          if (a['size'] is num) {
+            final mb = (a['size'] as num) / 1048576;
+            if (mb > 0) apkSize = '${mb.toStringAsFixed(1)} MB';
+          }
+          final dl = a['browser_download_url'];
+          if (dl is String && dl.startsWith('https://')) apkUrl = dl;
         }
       }
       final htmlUrl = j['html_url'];
@@ -369,6 +380,7 @@ class _SplashScreenState extends State<SplashScreen>
             : releaseUrl,
         notes: (j['body'] is String ? j['body'] as String : '').trim(),
         apkSize: apkSize,
+        apkUrl: apkUrl,
       );
     } catch (_) {
       return null;
@@ -388,7 +400,8 @@ class _SplashScreenState extends State<SplashScreen>
       if (m == null) return null;
       final version = _cleanVersion(Uri.decodeComponent(m.group(1)!));
       if (version == null) return null;
-      return _ReleaseInfo(version, url: releaseUrl);
+      return _ReleaseInfo(version,
+          url: releaseUrl, apkUrl: _directApkUrl(version));
     } catch (_) {
       return null;
     }
@@ -415,13 +428,19 @@ class _SplashScreenState extends State<SplashScreen>
       if (m == null) return null;
       final version = _cleanVersion(Uri.decodeComponent(m.group(1)!));
       if (version == null) return null;
-      return _ReleaseInfo(version, url: releaseUrl);
+      return _ReleaseInfo(version,
+          url: releaseUrl, apkUrl: _directApkUrl(version));
     } catch (_) {
       return null;
     } finally {
       client.close();
     }
   }
+
+  /// Direct asset URL for a release tag (asset name is stable).
+  static String _directApkUrl(String version) =>
+      'https://github.com/tayhidofficial/gps-camera-pro/releases/'
+      'download/v$version/GPSCameraPro.apk';
 
   /// 'v2.0.2' / ' 2.0.2 ' / 'v2.1' -> clean semver, else null.
   String? _cleanVersion(Object? raw) {
@@ -526,7 +545,15 @@ class _SplashScreenState extends State<SplashScreen>
     // Let the dialog exit animation finish before disposing the notifier
     // its ValueListenableBuilder is still listening to.
     Future<void>.delayed(const Duration(milliseconds: 400), countdown.dispose);
-    if (choice == 'update') await _open(_updateUrl ?? releaseUrl);
+    if (choice == 'update') {
+      // Start downloading the latest APK directly; only fall back to
+      // the release page if the direct download cannot be opened.
+      final direct =
+          _apkUrl ?? (_newVersion == null ? null : _directApkUrl(_newVersion!));
+      if (direct == null || !await _open(direct)) {
+        await _open(_updateUrl ?? releaseUrl);
+      }
+    }
   }
 
   void _goToCamera() {
@@ -537,10 +564,13 @@ class _SplashScreenState extends State<SplashScreen>
     );
   }
 
-  Future<void> _open(String url) async {
+  Future<bool> _open(String url) async {
     try {
-      await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
-    } catch (_) {}
+      return await launchUrl(Uri.parse(url),
+          mode: LaunchMode.externalApplication);
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Gentle staggered fade/slide-in for one block of the screen.
