@@ -2202,7 +2202,9 @@ class _CameraScreenState extends State<CameraScreen>
                 padding: const EdgeInsets.symmetric(vertical: 5),
                 child: Center(
                   child: SizedBox(
-                    width: 268,
+                    // Compact stock pill: stops sit close to the
+                    // centre circle (~26% / ~74%).
+                    width: min(230.0, MediaQuery.sizeOf(context).width - 48),
                     height: 68,
                     child: Stack(alignment: Alignment.center, children: [
                       // Glass pill bar.
@@ -2211,9 +2213,10 @@ class _CameraScreenState extends State<CameraScreen>
                         child: BackdropFilter(
                           filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
                           child: Container(
-                            width: 268,
+                            width: min(
+                                230.0, MediaQuery.sizeOf(context).width - 48),
                             height: 52,
-                            padding: const EdgeInsets.symmetric(horizontal: 26),
+                            padding: const EdgeInsets.symmetric(horizontal: 36),
                             decoration: BoxDecoration(
                               color: Colors.black.withValues(alpha: .12),
                               borderRadius: BorderRadius.circular(22),
@@ -2222,8 +2225,8 @@ class _CameraScreenState extends State<CameraScreen>
                                 mainAxisAlignment:
                                     MainAxisAlignment.spaceBetween,
                                 children: [
-                                  endLabel(left, Alignment.centerLeft),
-                                  endLabel(right, Alignment.centerRight),
+                                  endLabel(left, Alignment.center),
+                                  endLabel(right, Alignment.center),
                                 ]),
                           ),
                         ),
@@ -3067,12 +3070,12 @@ class _ZoomArcPainter extends CustomPainter {
     // translucent dark strip.
     if (fixedStops.isNotEmpty) {
       final rowY = radius + focalRowH / 2;
-      final span = min(size.width - 84, fixedStops.length * 56.0);
+      final span = min(size.width - 120, fixedStops.length * 44.0);
       c.drawRRect(
           RRect.fromRectAndRadius(
               Rect.fromCenter(
                   center: Offset(center.dx, rowY),
-                  width: span + 56,
+                  width: span + 44,
                   height: focalRowH - 4),
               const Radius.circular(18)),
           Paint()..color = Colors.black.withValues(alpha: 0.38));
