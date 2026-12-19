@@ -1990,8 +1990,8 @@ class _CameraScreenState extends State<CameraScreen>
 
   /// One slide step on the zoom arc / chip row. Relative (delta)
   /// mapping only, so the zoom never jumps when the finger moves
-  /// from the chips up onto the arc: below the dome, horizontal
-  /// slide distance zooms exponentially (right = in); on the dome,
+  /// from the chips up onto the arc: below the band, horizontal
+  /// slide distance zooms exponentially (right = in); on the band,
   /// the tangential part of the movement rotates the dial, which
   /// is the same sensitivity at the apex, so crossing onto the arc
   /// feels continuous.
@@ -2001,7 +2001,7 @@ class _CameraScreenState extends State<CameraScreen>
     final dist = rel.distance;
     final double dLog;
     if (rel.dy <= 8 && dist >= 40 && dist <= _arcRadius + 40) {
-      // On the dome: angular movement around the dome center.
+      // On the band: angular movement around the arc center.
       final theta = atan2(rel.dx, -rel.dy);
       final tangential = delta.dx * cos(theta) + delta.dy * sin(theta);
       dLog = (tangential / dist) / _ZoomArcPainter.anglePerLog;
@@ -2019,9 +2019,11 @@ class _CameraScreenState extends State<CameraScreen>
         if (_dialMaxZoom >= 19.9) 20.0,
       ];
 
-  /// Realme-stock zoom arc: a large black semicircle rising from
-  /// bottom-center over the shutter area, fine ticks + focal labels
-  /// rotating under the finger, the current zoom in yellow at the
+  /// Realme-stock zoom arc: a thin translucent semicircular band
+  /// rising from bottom-center over the shutter area (preview
+  /// visible through its transparent center), ticks + focal
+  /// labels on the band rotating under the finger, the current
+  /// zoom in yellow inside the apex,
   /// top-center, and a fixed focal row below it where the chips
   /// sit. It appears ONLY while sliding on the 1x/2x chips (or
   /// dragging the arc itself while it is still up) -- never on
@@ -2033,8 +2035,8 @@ class _CameraScreenState extends State<CameraScreen>
     final radius = width / 2 - 4;
     final height = radius + _ZoomArcPainter.focalRowH;
     final left = (screen.width - width) / 2;
-    // The fixed focal row sits where the zoom chips are; the dome
-    // rises above it over the preview / shutter area.
+    // The fixed focal row sits where the zoom chips are; the arc
+    // band rises above it over the preview / shutter area.
     final bottom = bottomPad + 124;
     _arcRadius = radius;
     _arcCenter = Offset(
@@ -2830,25 +2832,28 @@ class _GridPainter extends CustomPainter {
   bool shouldRepaint(_) => false;
 }
 
-/// Realme-stock zoom arc painter: a large black semicircle with
-/// fine ticks and focal labels along its curved edge. The dial
+/// Realme-stock zoom arc painter: a THIN translucent black arc
+/// BAND (not a filled dome -- the preview stays visible through
+/// the transparent center) with tick marks on the band and focal
+/// labels on the band at one fixed radius, so labels ride the
+/// band at every angle and never sink toward the center. The dial
 /// ROTATES under the finger -- tick/label angles are measured from
 /// the current zoom, so the current value always sits at the fixed
 /// yellow indicator at the top-center, lower focals to the left,
 /// higher to the right, scrolling smoothly as the zoom changes
-/// (log scale). Below the dome is the fixed focal row
+/// (log scale). Below the arc is the fixed focal row
 /// (0.6  1  2  5  10) in the place of the chips. Fixed geometry:
-/// the dome never shrinks or rescales while sliding.
+/// the band never shrinks or rescales while sliding.
 class _ZoomArcPainter extends CustomPainter {
   final double zoom, minZoom, maxZoom;
 
   /// Focal values labeled on the rotating arc (may include 20).
   final List<double> stops;
 
-  /// Focal values in the fixed row below the dome.
+  /// Focal values in the fixed row below the arc.
   final List<double> fixedStops;
 
-  /// Current zoom text, e.g. '2.2x', shown yellow at top-center.
+  /// Current zoom text, e.g. '2.2x', shown yellow inside the apex.
   final String label;
   const _ZoomArcPainter(
       {required this.zoom,
@@ -2858,7 +2863,7 @@ class _ZoomArcPainter extends CustomPainter {
       required this.fixedStops,
       required this.label});
 
-  /// Height of the fixed focal row below the dome diameter.
+  /// Height of the fixed focal row below the arc diameter.
   static const double focalRowH = 36;
 
   /// Dial rotation per e-fold of zoom. At the apex this matches
@@ -2885,28 +2890,47 @@ class _ZoomArcPainter extends CustomPainter {
     tp.paint(c, center - Offset(tp.width / 2, tp.height / 2));
   }
 
+  /// Width of the arc band (stock: a thin curved strip, the
+  /// center inside it stays transparent).
+  static const double bandW = 48;
+
   @override
   void paint(Canvas c, Size size) {
-    final radius = size.width / 2 - 4;
+    final radius = size.width / 2 - 4; // outer edge of the band
     final center = Offset(size.width / 2, radius);
     Offset at(double theta, double r) =>
         center + Offset(sin(theta) * r, -cos(theta) * r);
+    final bandRect =
+        Rect.fromCircle(center: center, radius: radius - bandW / 2);
 
-    // Black semicircular dome.
-    final dome = Path()
-      ..moveTo(center.dx - radius, center.dy)
-      ..arcTo(Rect.fromCircle(center: center, radius: radius), pi, pi, false)
-      ..close();
-    c.drawPath(dome, Paint()..color = Colors.black.withValues(alpha: 0.88));
-    c.drawPath(
-        dome,
+    // Translucent black arc BAND only -- no filled dome, so the
+    // camera preview shows through the middle of the arc.
+    c.drawArc(
+        bandRect,
+        pi,
+        pi,
+        false,
         Paint()
-          ..color = Colors.white.withValues(alpha: 0.14)
+          ..color = Colors.black.withValues(alpha: 0.72)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1);
+          ..strokeWidth = bandW);
+    // Hairline edges so the band reads against bright scenes.
+    for (final r in [radius, radius - bandW]) {
+      c.drawArc(
+          Rect.fromCircle(center: center, radius: r),
+          pi,
+          pi,
+          false,
+          Paint()
+            ..color = Colors.white.withValues(alpha: 0.22)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1);
+    }
 
-    // Fine ticks along the curved edge, rotating with the dial.
-    // One tick every ~4.6% of zoom; longer every 5th / 10th.
+    // Tick marks ON the band, radial, along the whole visible
+    // arc, rotating with the dial. One tick every ~4.6% of zoom;
+    // longer every 5th / 10th. Ticks occupy the outer part of
+    // the band; labels sit inside them (below).
     const step = 0.045;
     final kMin = (log(minZoom) / step).ceil();
     final kMax = (log(max(maxZoom, minZoom * 1.01)) / step).floor();
@@ -2920,38 +2944,44 @@ class _ZoomArcPainter extends CustomPainter {
       ..strokeCap = StrokeCap.round;
     for (var k = kMin; k <= kMax; k++) {
       final theta = anglePerLog * (k * step - log(zoom));
-      if (theta.abs() > 1.50) continue; // past the dome's sides
-      final len = k % 10 == 0 ? 17.0 : (k % 5 == 0 ? 12.0 : 7.0);
-      c.drawLine(at(theta, radius - 5 - len), at(theta, radius - 5),
+      if (theta.abs() > 1.52) continue; // past the band's ends
+      final len = k % 10 == 0 ? 15.0 : (k % 5 == 0 ? 11.0 : 7.0);
+      c.drawLine(at(theta, radius - 3 - len), at(theta, radius - 3),
           k % 5 == 0 ? majorTick : tick);
     }
 
-    // Focal labels on the arc, upright, just inside the ticks.
+    // Focal labels ON the band at ONE fixed radius (inner part
+    // of the band, just inside the ticks), upright. Same radius
+    // at every angle, so a label always sits on the band -- it
+    // never sinks toward the center as it scrolls to the side.
+    // Labels past the band ends are clipped, not drawn inside.
     for (final z in stops) {
       final theta = _theta(z);
-      if (theta.abs() > 1.38) continue; // scrolled off the dome
+      if (theta.abs() > 1.45) continue; // scrolled off the band
       final near = (log(z) - log(zoom)).abs() < 0.04;
       _text(
           c,
           _focal(z),
-          at(theta, radius - 70),
+          at(theta, radius - bandW + 15),
           TextStyle(
               color: near ? _yellow : Colors.white,
               fontSize: 13,
               fontWeight: FontWeight.bold));
     }
 
-    // Fixed yellow indicator at the apex + current zoom in yellow
-    // at the top-center of the arc.
+    // Fixed yellow indicator in the tick zone at the apex (stops
+    // short of the label zone so it never strikes through a
+    // focal label sitting at the apex).
     c.drawLine(
-        at(0, radius - 18),
-        at(0, radius - 4),
+        at(0, radius - 21),
+        at(0, radius - 2),
         Paint()
           ..color = _yellow
           ..strokeWidth = 3.5
           ..strokeCap = StrokeCap.round);
-    // Dark pill behind the readout so rotating ticks never cross
-    // the digits.
+    // Current zoom in yellow at the top-center, just inside the
+    // apex (transparent center), on a small dark pill so it
+    // stays readable over the preview.
     final tp = TextPainter(
       text: TextSpan(
           text: label,
@@ -2959,7 +2989,7 @@ class _ZoomArcPainter extends CustomPainter {
               color: _yellow, fontSize: 27, fontWeight: FontWeight.bold)),
       textDirection: TextDirection.ltr,
     )..layout();
-    final labelCenter = Offset(center.dx, 40);
+    final labelCenter = Offset(center.dx, bandW + 30);
     c.drawRRect(
         RRect.fromRectAndRadius(
             Rect.fromCenter(
@@ -2970,10 +3000,19 @@ class _ZoomArcPainter extends CustomPainter {
         Paint()..color = Colors.black.withValues(alpha: 0.55));
     tp.paint(c, labelCenter - Offset(tp.width / 2, tp.height / 2));
 
-    // Fixed focal row below the dome, where the chips sit.
+    // Fixed focal row below the arc, where the chips sit, on a
+    // translucent dark strip.
     if (fixedStops.isNotEmpty) {
       final rowY = radius + focalRowH / 2;
       final span = min(size.width - 72, fixedStops.length * 62.0);
+      c.drawRRect(
+          RRect.fromRectAndRadius(
+              Rect.fromCenter(
+                  center: Offset(center.dx, rowY),
+                  width: span + 56,
+                  height: focalRowH - 4),
+              const Radius.circular(18)),
+          Paint()..color = Colors.black.withValues(alpha: 0.55));
       for (var i = 0; i < fixedStops.length; i++) {
         final z = fixedStops[i];
         final x = fixedStops.length == 1
