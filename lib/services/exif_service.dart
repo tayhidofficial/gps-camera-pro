@@ -52,6 +52,17 @@ class ExifService {
       '${t.day.toString().padLeft(2, '0')} ${t.hour.toString().padLeft(2, '0')}:'
       '${t.minute.toString().padLeft(2, '0')}:${t.second.toString().padLeft(2, '0')}';
 
+  static String _offset(DateTime t) {
+    final o = t.timeZoneOffset;
+    final sign = o.isNegative ? '-' : '+';
+    final a = o.abs();
+    return '$sign${a.inHours.toString().padLeft(2, '0')}:'
+        '${(a.inMinutes % 60).toString().padLeft(2, '0')}';
+  }
+
+  static double _finite(double v, [double fallback = 0]) =>
+      v.isFinite ? v : fallback;
+
   static Uint8List? _app1(StampData d) {
     final utc = d.capturedAt.toUtc();
     final desc = _ascii(d.metadataText().replaceAll('\n', ' | '));
@@ -61,7 +72,7 @@ class ExifService {
 
     final ifd0 = <_Entry>[
       _Entry.ascii(0x010E, desc), // ImageDescription
-      _Entry.ascii(0x0131, 'GPS Camera Pro 2.0.2'), // Software
+      _Entry.ascii(0x0131, 'GPS Camera Pro 2.0.3'), // Software
       _Entry.ascii(0x0132, _dt(d.capturedAt)), // DateTime
       if (d.author.isNotEmpty) _Entry.ascii(0x013B, _ascii(d.author)), // Artist
       _Entry.long(0x8769, 0), // ExifIFD pointer (patched below)
@@ -70,26 +81,33 @@ class ExifService {
     final exif = <_Entry>[
       _Entry.ascii(0x9003, _dt(d.capturedAt)), // DateTimeOriginal
       _Entry.ascii(0x9004, _dt(d.capturedAt)), // DateTimeDigitized
+      _Entry.ascii(0x9010, _offset(d.capturedAt)), // OffsetTime
+      _Entry.ascii(0x9011, _offset(d.capturedAt)), // OffsetTimeOriginal
+      _Entry.ascii(0x9012, _offset(d.capturedAt)), // OffsetTimeDigitized
       _Entry.undefined(0x9286, comment.toBytes()), // UserComment
     ];
     final gps = <_Entry>[
       _Entry.bytes(0x0000, [2, 3, 0, 0]), // GPSVersionID
-      _Entry.ascii(0x0001, d.lat >= 0 ? 'N' : 'S'),
-      _Entry.rationals(0x0002, _dms(d.lat)),
-      _Entry.ascii(0x0003, d.lon >= 0 ? 'E' : 'W'),
-      _Entry.rationals(0x0004, _dms(d.lon)),
-      _Entry.bytes(0x0005, [d.alt < 0 ? 1 : 0]), // altitude ref
-      _Entry.rationals(0x0006, [d.alt.abs()]),
+      _Entry.ascii(0x0001, _finite(d.lat) >= 0 ? 'N' : 'S'),
+      _Entry.rationals(0x0002, _dms(_finite(d.lat).clamp(-90, 90).toDouble())),
+      _Entry.ascii(0x0003, _finite(d.lon) >= 0 ? 'E' : 'W'),
+      _Entry.rationals(
+          0x0004, _dms(_finite(d.lon).clamp(-180, 180).toDouble())),
+      _Entry.bytes(0x0005, [_finite(d.alt) < 0 ? 1 : 0]), // altitude ref
+      _Entry.rationals(0x0006, [_finite(d.alt).abs()]),
       _Entry.rationals(0x0007, [
         utc.hour.toDouble(),
         utc.minute.toDouble(),
         utc.second + utc.millisecond / 1000,
       ]), // GPSTimeStamp (UTC)
+      _Entry.ascii(0x000C, 'K'), // speed ref: km/h
+      _Entry.rationals(0x000D, [_finite(d.speed).abs() * 3.6]), // GPSSpeed
       _Entry.ascii(0x0010, 'M'), // direction ref: magnetic north
-      _Entry.rationals(0x0011, [(d.heading % 360 + 360) % 360]),
+      _Entry.rationals(0x0011, [(_finite(d.heading) % 360 + 360) % 360]),
       _Entry.ascii(0x001D,
           '${utc.year.toString().padLeft(4, '0')}:${utc.month.toString().padLeft(2, '0')}:${utc.day.toString().padLeft(2, '0')}'),
-      _Entry.rationals(0x001F, [d.acc < 0 ? 0 : d.acc]), // GPSHPositioningError
+      _Entry.rationals(0x001F,
+          [_finite(d.acc) < 0 ? 0 : _finite(d.acc)]), // GPSHPositioningError
     ];
 
     // Layout: TIFF header (8) | IFD0 | ExifIFD | GPSIFD | external values.
@@ -199,7 +217,7 @@ class _Entry {
   factory _Entry.rationals(int tag, List<double> vs) {
     final b = BytesBuilder();
     for (final v in vs) {
-      final num = ((v < 0 ? 0 : v) * 10000).round();
+      final num = ((!v.isFinite || v < 0 ? 0 : v) * 10000).round();
       b.add(ExifService._longBytes(num));
       b.add(ExifService._longBytes(10000));
     }

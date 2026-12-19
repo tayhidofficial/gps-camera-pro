@@ -11,7 +11,9 @@ import 'settings.dart';
 /// Layers: `osm_0` OpenStreetMap street, `esri_1` Esri World Imagery
 /// satellite, `carto_0` Carto Voyager (user's free key), `google_0` /
 /// `google_1` Google Static Maps centred images (user's own key, cached
-/// by rounded coordinates under `google_<type>/17/<lat>_<lon>.png`).
+/// by rounded coordinates under `google_<type>/<zoom>/<lat>_<lon>.png`,
+/// zoom included so a zoom change never serves a stale-zoom image as
+/// fresh; older-zoom images remain readable as an offline fallback).
 ///
 /// Every tile the stamp/gallery uses is auto-cached here, so revisiting
 /// an area works with no internet. "Download this area" pre-fetches
@@ -20,10 +22,28 @@ import 'settings.dart';
 /// allow bulk offline download — their tiles are only auto-cached as
 /// they are used).
 class OfflineMapService {
-  static const userAgent = 'GPSCameraPro/2.0.2';
+  static const userAgent = 'GPSCameraPro/2.0.3';
   static const maxDownloadTiles = 600;
   static const minZoom = 13;
+  // Bulk area downloads still top out at z16 (tile-count cap); the
+  // stamp/live mini-map target zoom below is closer, and falls back
+  // to these cached lower zooms (crop-scaled) when offline.
   static const maxZoom = 16;
+
+  /// Mini-map target zoom (stamp + live preview + prefetch, one
+  /// source of truth): satellite z18 for Esri World Imagery and
+  /// Google hybrid, street z18 for OSM, Carto Voyager and Google
+  /// roadmap — a close-up where buildings/roads are identifiable,
+  /// one level (2x linear) closer than the old z17. Satellite z19
+  /// was rejected: Esri imagery gaps/upscaling are common there.
+  static const satelliteZoom = 18;
+  static const streetZoom = 18;
+
+  static int mapZoomFor(Settings s) =>
+      s.mapType == 1 ? satelliteZoom : streetZoom;
+
+  static int zoomForLayer(String layer) =>
+      layer.endsWith('_1') ? satelliteZoom : streetZoom;
 
   static Directory? _rootCache;
 
@@ -53,10 +73,11 @@ class OfflineMapService {
   static Future<File> tileFile(String layer, int z, int x, int y) async =>
       File('${(await root()).path}/$layer/$z/$x/$y.png');
 
-  static Future<File> googleFile(double lat, double lon, int mapType) async {
+  static Future<File> googleFile(double lat, double lon, int mapType,
+      {int zoom = satelliteZoom}) async {
     String fmt(double v) =>
         v.toStringAsFixed(4).replaceAll('-', 'm').replaceAll('.', '_');
-    return File('${(await root()).path}/google_${mapType == 1 ? 1 : 0}/17/'
+    return File('${(await root()).path}/google_${mapType == 1 ? 1 : 0}/$zoom/'
         '${fmt(lat)}_${fmt(lon)}.png');
   }
 
@@ -106,13 +127,14 @@ class OfflineMapService {
           String layer, int z, int x, int y, List<int> bytes) async =>
       _writeFile(await tileFile(layer, z, x, y), bytes);
 
-  static Future<Uint8List?> readGoogle(
-          double lat, double lon, int mapType) async =>
-      _readFile(await googleFile(lat, lon, mapType));
+  static Future<Uint8List?> readGoogle(double lat, double lon, int mapType,
+          {int zoom = satelliteZoom}) async =>
+      _readFile(await googleFile(lat, lon, mapType, zoom: zoom));
 
   static Future<void> writeGoogle(
-          double lat, double lon, int mapType, List<int> bytes) async =>
-      _writeFile(await googleFile(lat, lon, mapType), bytes);
+          double lat, double lon, int mapType, List<int> bytes,
+          {int zoom = satelliteZoom}) async =>
+      _writeFile(await googleFile(lat, lon, mapType, zoom: zoom), bytes);
 
   static Uri tileUrl(String layer, int z, int x, int y,
       {String cartoKey = ''}) {
@@ -185,7 +207,8 @@ class OfflineMapService {
   /// where topZoom is the highest zoom whose full-coverage tile count
   /// (all layers, all zooms) stays within [maxDownloadTiles]. Bigger
   /// radius / both layers therefore trade top zoom for coverage; the
-  /// stamp falls back to a lower cached zoom when z16 is not cached.
+  /// stamp falls back to a lower cached zoom when its z18 target
+  /// is not cached.
   static OfflinePlan plan(
       double lat, double lon, double radiusKm, List<String> layers) {
     // Extreme latitudes widen the longitude range hugely; shrink the

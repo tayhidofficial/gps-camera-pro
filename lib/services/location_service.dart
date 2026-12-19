@@ -4,7 +4,7 @@ import 'dart:io' show Platform;
 import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
-import 'package:intl/intl.dart';
+import 'package:intl/intl.dart' hide TextDirection;
 import '../models/models.dart';
 import 'settings.dart';
 
@@ -153,7 +153,7 @@ class LocationService {
       });
       final r = await http.get(u, headers: {
         'User-Agent':
-            'GPSCameraPro/2.0.2 (github.com/tayhidofficial/gps-camera-pro)'
+            'GPSCameraPro/2.0.3 (github.com/tayhidofficial/gps-camera-pro)'
       }).timeout(const Duration(seconds: 5));
       if (r.statusCode == 200) {
         final j = jsonDecode(r.body) as Map<String, dynamic>;
