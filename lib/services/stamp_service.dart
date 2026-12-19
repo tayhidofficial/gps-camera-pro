@@ -16,9 +16,19 @@ import 'settings.dart';
 
 class StampService {
   static final _tileCache = <String, (ui.Image, double, double)?>{};
+  // Cache keys whose image is not a complete z17 map (lower-zoom or
+  // partial disk fallback, or a Google disk image that may predate
+  // z17): served instantly, upgraded in the background (see
+  // _revalidate) so the next shot gets the sharper centered map.
+  static final _tileCacheStale = <String>{};
   // In-flight tile fetches, so a prefetch and a capture-time render for
   // the same spot share one network request instead of racing two.
   static final _tileInFlight = <String, Future<(ui.Image, double, double)?>>{};
+  // Stale-while-revalidate backoff: when a cached lower-zoom (or old
+  // Google) map is served instantly, a background z17 fetch upgrades
+  // the cache for the next shot; after a failure (offline) do not
+  // retry that background fetch until this time, per layer.
+  static final _revalidateAfter = <String, DateTime>{};
   // Decoded logo, cached across shots (key includes the file mtime for
   // a user-picked company logo, so replacing the file still updates).
   static String? _logoCacheKey;
@@ -66,10 +76,11 @@ class StampService {
     // Competitor-compact stamp: everything sized in k (fonts, map,
     // chips, QR, dial, paddings) renders ~35% smaller relative to the
     // photo than v2.0.0, across all 10 templates. The panel itself
-    // stays inset from the edges (see margin / panelW below), so the
-    // text column is wider relative to the font and values fit whole.
+    // now spans the full photo width edge to edge (see panelW below),
+    // so the text column is wider relative to the font and values
+    // fit whole; pad keeps text clear of the photo edges.
     k = min(k, min(w / 700, h / 640)) * 0.65;
-    final pad = 22 * k, gap = 16 * k;
+    final pad = 25 * k, gap = 16 * k;
     // Template sizing: 0 Classic, 1 Compact (smaller), 2 Pro (full),
     // 3 Minimal (few rows, no chips).
     final tpl = s.stampTemplate.clamp(0, 9);
@@ -93,8 +104,9 @@ class StampService {
     final fontSize = (tpl == 1 ? 22 : 26) * k,
         lineH = fontSize * 1.42,
         iconS = fontSize * 1.05;
-    // Inset like the competitor (~3% of photo width each side), not
-    // scaled down with k, so panels never run edge-to-edge.
+    // Overlay inset (~3% of photo width) for the watermark / QR chip
+    // in the corner opposite the stamp. The stamp panel itself is
+    // full-width and flush with the photo edges (no margin).
     final margin = w * 0.032;
 
     // Tile and logo in parallel. The tile gets a hard 2.5 s deadline
@@ -140,12 +152,13 @@ class StampService {
 
     // Lay out each detail row: [icon] text (text may wrap, capped).
     final rows = d.rows(s);
-    // Stamp position: 0 bottom-left, 1 bottom-right, 2 top-left, 3 top-right.
-    // Panel never crosses the opposite margin on narrow photos.
-    final panelW = tpl == 1 ? min(w * 0.8, w - 2 * margin) : w - 2 * margin;
-    final panelX = (s.stampPosition == 1 || s.stampPosition == 3)
-        ? w - margin - panelW
-        : margin;
+    // Stamp position: 0 bottom-left, 1 bottom-right, 2 top-left,
+    // 3 top-right. The panel spans 100% of the photo width in every
+    // position (left/right variants included); the position only
+    // picks top vs bottom flush edge, plus which opposite corner the
+    // watermark / QR overlay uses. Inner pad keeps text off the edges.
+    final panelW = w;
+    final panelX = 0.0;
     // Shrink the mini-map before squeezing the text column below a
     // readable width (large map + chips/QR + max font, narrow portrait).
     if (tile != null) {
@@ -169,7 +182,7 @@ class StampService {
     // Total row budget so the panel itself always fits the photo height;
     // long address (first row) gets 3 lines, other rows 2, then rows
     // degrade to 1 line / are dropped instead of pushing off-photo.
-    final rowsBudget = max(lineH, h - 2 * margin - 2 * pad);
+    final rowsBudget = max(lineH, h - 2 * pad);
     for (var i = 0; i < rows.length; i++) {
       final left = rowsBudget - rowsH;
       if (left < lineH * 0.9) break;
@@ -198,7 +211,7 @@ class StampService {
     final contentH = max(rowsH, max(tile == null ? 0.0 : mapSize, rightH));
     final panelH = contentH + 2 * pad;
     final stampAtTop = s.stampPosition >= 2;
-    final panelTop = stampAtTop ? margin : h - margin - panelH;
+    final panelTop = stampAtTop ? 0.0 : h - panelH;
 
     final rec = ui.PictureRecorder();
     final c = Canvas(rec);
@@ -271,19 +284,81 @@ class StampService {
       return size * 1.35 + p.width;
     }
 
+    // Rounded rect for a panel/map touching photo edges: corners at
+    // a photo corner are square (flush), the free corners keep the
+    // radius, so a bottom panel has rounded top corners and a square
+    // bottom edge sitting flush on the photo's bottom edge.
+    RRect flushRRect(Rect r, double radius) {
+      final rad = Radius.circular(radius);
+      bool flushL = r.left <= 0.5, flushR = r.right >= w - 0.5;
+      bool flushT = r.top <= 0.5, flushB = r.bottom >= h - 0.5;
+      return RRect.fromRectAndCorners(r,
+          topLeft: flushL && flushT ? Radius.zero : rad,
+          topRight: flushR && flushT ? Radius.zero : rad,
+          bottomLeft: flushL && flushB ? Radius.zero : rad,
+          bottomRight: flushR && flushB ? Radius.zero : rad);
+    }
+
     void panelRect(Rect r, {double? radius}) {
-      final rr = RRect.fromRectAndRadius(
-          r, Radius.circular(radius ?? s.cornerRadius * k));
+      final rad = radius ?? s.cornerRadius * k;
       if (s.panelTheme != 4) {
         c.drawRRect(
-            rr,
+            flushRRect(r, rad),
             Paint()
               ..color =
                   Color(Settings.stampPanelColors[s.panelTheme.clamp(0, 4)])
                       .withValues(alpha: s.opacity));
       }
-      c.drawRRect(
-          rr,
+      // Accent outline only on edges that are not flush with the
+      // photo, so no stray line runs along the photo's own edge.
+      final flushL = r.left <= 0.5, flushR = r.right >= w - 0.5;
+      final flushT = r.top <= 0.5, flushB = r.bottom >= h - 0.5;
+      double cr(bool a, bool b) => a && b ? 0 : rad;
+      final rTL = cr(flushL, flushT), rTR = cr(flushR, flushT);
+      final rBR = cr(flushR, flushB), rBL = cr(flushL, flushB);
+      final path = Path();
+      // Top edge + top-right arc, right edge + bottom-right arc, ...
+      // A flush edge is skipped (moveTo its end); its corner arcs are
+      // still drawn, they curve away from the photo edge.
+      if (flushT) {
+        path.moveTo(r.right - rTR, r.top);
+      } else {
+        path.moveTo(r.left + rTL, r.top);
+        path.lineTo(r.right - rTR, r.top);
+      }
+      if (rTR > 0) {
+        path.arcToPoint(Offset(r.right, r.top + rTR),
+            radius: Radius.circular(rTR));
+      }
+      if (flushR) {
+        path.moveTo(r.right, r.bottom - rBR);
+      } else {
+        path.lineTo(r.right, r.bottom - rBR);
+      }
+      if (rBR > 0) {
+        path.arcToPoint(Offset(r.right - rBR, r.bottom),
+            radius: Radius.circular(rBR));
+      }
+      if (flushB) {
+        path.moveTo(r.left + rBL, r.bottom);
+      } else {
+        path.lineTo(r.left + rBL, r.bottom);
+      }
+      if (rBL > 0) {
+        path.arcToPoint(Offset(r.left, r.bottom - rBL),
+            radius: Radius.circular(rBL));
+      }
+      if (flushL) {
+        path.moveTo(r.left, r.top + rTL);
+      } else {
+        path.lineTo(r.left, r.top + rTL);
+      }
+      if (rTL > 0) {
+        path.arcToPoint(Offset(r.left + rTL, r.top),
+            radius: Radius.circular(rTL));
+      }
+      c.drawPath(
+          path,
           Paint()
             ..color = accent.withValues(alpha: 0.35)
             ..style = PaintingStyle.stroke
@@ -292,14 +367,22 @@ class StampService {
 
     void tileRect(Rect dst, {double radius = 16}) {
       if (tile == null) return;
+      final imgW = tile.$1.width.toDouble(), imgH = tile.$1.height.toDouble();
+      // Crop the source around the pin at the destination's aspect
+      // ratio, so the pin lands at the exact center of the map rect
+      // (the tile image is built centered on the pin; see _fetchTile)
+      // with no stretch distortion on tall/wide map rects.
+      final pinPx = Offset(tile.$2 * imgW, tile.$3 * imgH);
+      var halfW = min(pinPx.dx, imgW - pinPx.dx);
+      var halfH = min(pinPx.dy, imgH - pinPx.dy);
+      halfW = min(halfW, halfH * dst.width / dst.height);
+      halfH = halfW * dst.height / dst.width;
+      final src =
+          Rect.fromCenter(center: pinPx, width: halfW * 2, height: halfH * 2);
       c.save();
-      c.clipRRect(RRect.fromRectAndRadius(dst, Radius.circular(radius * k)));
+      c.clipRRect(flushRRect(dst, radius * k));
       c.drawImageRect(
-          tile.$1,
-          Rect.fromLTWH(
-              0, 0, tile.$1.width.toDouble(), tile.$1.height.toDouble()),
-          dst,
-          Paint());
+          tile.$1, src, dst, Paint()..filterQuality = FilterQuality.medium);
       final google = s.mapProvider == 2 && s.googleKey.trim().isNotEmpty;
       final attr = google
           ? ''
@@ -318,10 +401,9 @@ class StampService {
         ap.paint(c, Offset(dst.left + 5 * k, dst.bottom - ap.height - 3 * k));
       }
       c.restore();
-      final pin = Offset(
-          dst.left + tile.$2 * dst.width, dst.top + tile.$3 * dst.height);
-      c.drawCircle(pin, 9 * k, Paint()..color = Colors.white);
-      c.drawCircle(pin, 6 * k, Paint()..color = Colors.red);
+      // Pin at the exact center of the map thumbnail.
+      c.drawCircle(dst.center, 9 * k, Paint()..color = Colors.white);
+      c.drawCircle(dst.center, 6 * k, Paint()..color = Colors.red);
     }
 
     // Small watermark chip on the corner opposite the stamp card.
@@ -379,15 +461,16 @@ class StampService {
 
     // ---- templates 4-9 (user-supplied designs) ----
     if (tpl >= 4) {
-      final pw = w - 2 * margin;
-      final px = margin;
+      // Full photo width, edge to edge, flush top or bottom.
+      final pw = w;
+      final px = 0.0;
       final fs = 25 * k, lh = 35 * k;
       final atTop = s.stampPosition >= 2;
       final title = d.address.isEmpty ? d.latLong(s) : d.address;
       final flagT = (s.showFlag && d.flag.isNotEmpty) ? ' ${d.flag}' : '';
       final mapScale = [0.75, 1.0, 1.3][s.mapSizePref.clamp(0, 2)];
       final hasMap = s.showMap && tile != null;
-      double topFor(double panelH) => atTop ? margin : h - margin - panelH;
+      double topFor(double panelH) => atTop ? 0.0 : h - panelH;
 
       // Plain info lines shared by several templates.
       List<String> lines(
@@ -561,9 +644,8 @@ class StampService {
         panelRect(Rect.fromLTWH(px, top, pw, panelH));
         if (mapW > 0) {
           c.save();
-          c.clipRRect(RRect.fromRectAndRadius(
-              Rect.fromLTWH(px, top, pw, panelH),
-              Radius.circular(s.cornerRadius * k)));
+          c.clipRRect(flushRRect(
+              Rect.fromLTWH(px, top, pw, panelH), s.cornerRadius * k));
           tileRect(Rect.fromLTWH(px, top, mapW, panelH), radius: 0);
           c.restore();
         }
@@ -772,55 +854,12 @@ class StampService {
       return done;
     }
 
-    // Stamp card: rounded panel inset from the photo edges.
-    final panel = RRect.fromRectAndRadius(
-      Rect.fromLTWH(panelX, panelTop, panelW, panelH),
-      Radius.circular(s.cornerRadius * k),
-    );
-    if (s.panelTheme != 4) {
-      c.drawRRect(
-          panel,
-          Paint()
-            ..color = Color(Settings.stampPanelColors[s.panelTheme.clamp(0, 4)])
-                .withValues(alpha: s.opacity));
-    }
-    c.drawRRect(
-        panel,
-        Paint()
-          ..color = accent.withValues(alpha: 0.35)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.5 * k);
+    // Stamp card: full-width panel flush with the top/bottom edge.
+    panelRect(Rect.fromLTWH(panelX, panelTop, panelW, panelH));
 
     void drawTile(double x, double y) {
       if (tile == null || mapSize <= 0) return;
-      final dst = Rect.fromLTWH(x, y, mapSize, mapSize);
-      c.save();
-      c.clipRRect(RRect.fromRectAndRadius(dst, Radius.circular(16 * k)));
-      c.drawImageRect(
-          tile.$1,
-          Rect.fromLTWH(
-              0, 0, tile.$1.width.toDouble(), tile.$1.height.toDouble()),
-          dst,
-          Paint());
-      // Map attribution (required by the tile providers).
-      final google = s.mapProvider == 2 && s.googleKey.trim().isNotEmpty;
-      final attr = google
-          ? '' // Google draws its own logo/attribution in the image
-          : s.mapType == 1
-              ? 'Esri, Maxar, Earthstar Geographics'
-              : s.mapProvider == 1 && s.cartoKey.trim().isNotEmpty
-                  ? '© OpenStreetMap, © CARTO'
-                  : '© OpenStreetMap';
-      if (attr.isNotEmpty) {
-        final ap = tp(attr, 11 * k,
-            color: Colors.white, maxW: mapSize - 8 * k, maxLines: 1);
-        ap.paint(c, Offset(dst.left + 4 * k, dst.bottom - ap.height - 3 * k));
-      }
-      c.restore();
-      final pin =
-          Offset(dst.left + tile.$2 * mapSize, dst.top + tile.$3 * mapSize);
-      c.drawCircle(pin, 9 * k, Paint()..color = Colors.white);
-      c.drawCircle(pin, 6 * k, Paint()..color = Colors.red);
+      tileRect(Rect.fromLTWH(x, y, mapSize, mapSize));
     }
 
     final innerX = panelX + pad;
@@ -1031,7 +1070,7 @@ class StampService {
     return img;
   }
 
-  /// Warm the tile + logo caches before capture (call on GPS fix /
+  /// Warm the z17 tile + logo caches before capture (call on GPS fix /
   /// location update, throttled by the caller) so stamping after the
   /// shutter does no network or logo decode work. The background
   /// fetch may take up to 8 s; a capture in the meantime only waits
@@ -1049,17 +1088,23 @@ class StampService {
     }
   }
 
-  /// Mini-map image + fractional pin position inside it (cached).
-  /// Provider: 0 OpenStreetMap, 1 Carto Voyager (free key),
-  /// 2 Google Static Maps (user's own API key). Missing key = OSM.
-  /// Satellite (mapType 1): Google hybrid, or Esri World Imagery tiles.
+  /// Mini-map zoom: one level closer than v2.0.1 (was z16). Offline
+  /// area downloads still top out at z16, so a z17 miss falls back to
+  /// the cached lower zoom (pin still centered, see _fetchTile).
+  static const _mapZoom = 17;
+
+  /// Mini-map image with the pin at its exact center (0.5, 0.5),
+  /// cached per rounded coordinate. Provider: 0 OpenStreetMap,
+  /// 1 Carto Voyager (free key), 2 Google Static Maps (user's own
+  /// API key). Missing key = OSM. Satellite (mapType 1): Google
+  /// hybrid, or Esri World Imagery tiles.
   static Future<(ui.Image, double, double)?> _tile(
       double lat, double lon, Settings s,
       {Duration netTimeout = const Duration(milliseconds: 2500)}) {
     // Share one fetch between a prefetch and a capture-time render
     // for (nearly) the same spot; the first caller's timeout wins.
     final flightKey =
-        '${s.mapProvider}/${s.mapType}/${lat.toStringAsFixed(4)},${lon.toStringAsFixed(4)}';
+        '${s.mapProvider}/${s.mapType}/$_mapZoom/${lat.toStringAsFixed(4)},${lon.toStringAsFixed(4)}';
     final running = _tileInFlight[flightKey];
     if (running != null) return running;
     final fetch = _fetchTile(lat, lon, s, netTimeout);
@@ -1071,106 +1116,306 @@ class StampService {
     });
   }
 
+  static Future<ui.Image?> _decode(List<int> bytes) async {
+    try {
+      return (await (await ui.instantiateImageCodec(Uint8List.fromList(bytes)))
+              .getNextFrame())
+          .image;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static void _cacheTile(
+      String key, (ui.Image, double, double) result, bool stale) {
+    if (_tileCache.length > 12 && !_tileCache.containsKey(key)) {
+      _tileCache.clear();
+      _tileCacheStale.clear();
+    }
+    _tileCache[key] = result;
+    if (stale) {
+      _tileCacheStale.add(key);
+    } else {
+      _tileCacheStale.remove(key);
+    }
+  }
+
+  /// Background upgrade of a stale (lower-zoom / partial / old
+  /// Google) map to a complete z17 one. Runs at most once per layer
+  /// per 30 s window: the timestamp is set before starting (so it
+  /// also deduplicates concurrent attempts) and cleared only on
+  /// success, so offline shots do not spam the network.
+  static void _revalidate(String layer, Future<bool> Function() upgrade) {
+    final now = DateTime.now();
+    final after = _revalidateAfter[layer];
+    if (after != null && now.isBefore(after)) return;
+    _revalidateAfter[layer] = now.add(const Duration(seconds: 30));
+    () async {
+      try {
+        if (await upgrade()) _revalidateAfter.remove(layer);
+      } catch (_) {
+        // Keep the backoff; the stale map keeps serving meanwhile.
+      }
+    }();
+  }
+
+  /// Composite map image centered exactly on the pin at zoom [z2]:
+  /// the one-tile-wide window [xf2-0.5, xf2+0.5] x [yf2-0.5, yf2+0.5]
+  /// (xf/yf are fractional tile coords at [_mapZoom]), stitched from
+  /// the 1-4 tiles it overlaps (x wraps at the antimeridian, y past
+  /// the poles stays blank over a stretched backdrop). Returns the
+  /// 512x512 image plus whether every needed tile was present;
+  /// null when the tile containing the pin itself is unavailable.
+  /// Disk-only unless [online], which fetches (and auto-caches)
+  /// missing tiles. Never throws.
+  static Future<(ui.Image, bool)?> _composite(
+      String layer, int z2, double xf, double yf,
+      {required bool online,
+      String cartoKey = '',
+      Duration timeout = const Duration(seconds: 8)}) async {
+    try {
+      final scale = (1 << (_mapZoom - z2)).toDouble();
+      final xf2 = xf / scale, yf2 = yf / scale;
+      final left = xf2 - 0.5, top = yf2 - 0.5;
+      final n = 1 << z2;
+      final txs = [for (var x = left.floor(); x < left + 1; x++) x];
+      final tys = [for (var y = top.floor(); y < top + 1; y++) y];
+      // Fetch/read all needed tiles in parallel.
+      final jobs = <(int, int, Future<Uint8List?>)>[
+        for (final ty in tys)
+          if (ty >= 0 && ty < n)
+            for (final tx in txs)
+              (
+                tx,
+                ty,
+                online
+                    ? OfflineMapService.fetchTileBytes(
+                        layer, z2, ((tx % n) + n) % n, ty,
+                        cartoKey: cartoKey, timeout: timeout)
+                    : OfflineMapService.readTile(
+                        layer, z2, ((tx % n) + n) % n, ty),
+              ),
+      ];
+      final bytes = await Future.wait([for (final j in jobs) j.$3]);
+      final pinTx = xf2.floor(), pinTy = yf2.floor();
+      ui.Image? pinImg;
+      final tiles = <(int, int, ui.Image)>[];
+      var complete = true;
+      for (var i = 0; i < jobs.length; i++) {
+        final b = bytes[i];
+        final img = b == null ? null : await _decode(b);
+        if (img == null) {
+          complete = false;
+          if (jobs[i].$1 == pinTx && jobs[i].$2 == pinTy) {
+            for (final t in tiles) {
+              t.$3.dispose();
+            }
+            return null; // no tile under the pin: unusable
+          }
+          continue;
+        }
+        tiles.add((jobs[i].$1, jobs[i].$2, img));
+        if (jobs[i].$1 == pinTx && jobs[i].$2 == pinTy) pinImg = img;
+      }
+      if (pinImg == null) {
+        for (final t in tiles) {
+          t.$3.dispose();
+        }
+        return null;
+      }
+      const size = 512.0;
+      final rec = ui.PictureRecorder();
+      final c = Canvas(rec);
+      // Backdrop: the pin tile stretched over the whole window, so a
+      // missing neighbour quadrant (partial offline cache) or polar
+      // blank shows smeared map instead of a hole. Fully covered
+      // when the composite is complete.
+      c.drawImageRect(
+          pinImg,
+          Rect.fromLTWH(
+              0, 0, pinImg.width.toDouble(), pinImg.height.toDouble()),
+          const Rect.fromLTWH(0, 0, size, size),
+          Paint()..filterQuality = FilterQuality.medium);
+      for (final (tx, ty, img) in tiles) {
+        c.drawImageRect(
+            img,
+            Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
+            Rect.fromLTWH((tx - left) * size, (ty - top) * size, size, size),
+            Paint()..filterQuality = FilterQuality.medium);
+      }
+      final out = await rec.endRecording().toImage(512, 512);
+      for (final t in tiles) {
+        t.$3.dispose();
+      }
+      return (out, complete);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Online z17 tile composite; caches and reports success only when
+  /// complete, so a partial fetch never replaces a complete
+  /// lower-zoom map already serving from cache.
+  static Future<bool> _upgradeTiles(
+      String layer, double xf, double yf, Settings s, String key) async {
+    final comp = await _composite(layer, _mapZoom, xf, yf,
+        online: true, cartoKey: s.cartoKey);
+    if (comp != null && comp.$2) {
+      _cacheTile(key, (comp.$1, 0.5, 0.5), false);
+      return true;
+    }
+    comp?.$1.dispose();
+    // z17 unavailable here (e.g. an Esri imagery gap): a complete
+    // z16 composite still beats a partial map, served as stale so
+    // z17 is retried after the backoff.
+    final lower = await _composite(layer, _mapZoom - 1, xf, yf,
+        online: true, cartoKey: s.cartoKey);
+    if (lower != null && lower.$2) {
+      _cacheTile(key, (lower.$1, 0.5, 0.5), true);
+    } else {
+      lower?.$1.dispose();
+    }
+    return false;
+  }
+
+  /// Google Static Maps at z17, centered on the exact coordinates.
+  /// Caches (fresh) and writes through to the disk cache on success.
+  static Future<(ui.Image, double, double)?> _googleOnline(
+      double lat, double lon, Settings s, String key, Duration timeout) async {
+    try {
+      final url = Uri.https('maps.googleapis.com', '/maps/api/staticmap', {
+        'center': '$lat,$lon',
+        'zoom': '$_mapZoom',
+        'size': '256x256',
+        'scale': '2',
+        'maptype': s.mapType == 1 ? 'hybrid' : 'roadmap',
+        'key': s.googleKey.trim(),
+      });
+      final r = await http.get(url, headers: {
+        'User-Agent': OfflineMapService.userAgent
+      }).timeout(timeout);
+      if (r.statusCode != 200) return null; // don't cache failures
+      await OfflineMapService.writeGoogle(lat, lon, s.mapType, r.bodyBytes);
+      final img = await _decode(r.bodyBytes);
+      if (img == null) return null;
+      final result = (img, 0.5, 0.5);
+      _cacheTile(key, result, false);
+      return result;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<(ui.Image, double, double)?> _fetchTile(
       double lat, double lon, Settings s, Duration netTimeout) async {
     try {
-      const z = 16;
       final provider = (s.mapProvider == 1 && s.cartoKey.trim().isNotEmpty) ||
               (s.mapProvider == 2 && s.googleKey.trim().isNotEmpty)
           ? s.mapProvider
           : 0;
-      final n = (1 << z).toDouble();
+      final n = (1 << _mapZoom).toDouble();
       final clat = lat.clamp(-85.0511, 85.0511).toDouble();
       final clon = ((lon + 180) % 360 + 360) % 360 - 180;
-      final xf = (clon + 180) / 360 * n;
+      // Clamp inside the tile grid so the pin tile always exists
+      // (exact antimeridian / pole latitudes land on the boundary).
+      final xf = ((clon + 180) / 360 * n).clamp(0.0, n - 0.001).toDouble();
       final lr = clat * pi / 180;
-      final yf = (1 - log(tan(lr) + 1 / cos(lr)) / pi) / 2 * n;
-      final x = xf.floor().clamp(0, (1 << z) - 1);
-      final y = yf.floor().clamp(0, (1 << z) - 1);
-      // Google maps are centred on the exact coordinates, so they must not
-      // be shared between nearby shots the way a plain tile can.
-      final key = provider == 2
-          ? '$provider/${s.mapType}/$z/${lat.toStringAsFixed(4)},${lon.toStringAsFixed(4)}'
-          : '$provider/${s.mapType}/$z/$x/$y';
-      if (_tileCache.containsKey(key)) {
-        final t = _tileCache[key];
-        if (t == null) return null;
-        // Recompute the pin for THIS shot; a cached tile may have been
-        // fetched for a different spot inside the same tile.
-        return provider == 2 ? t : (t.$1, xf - x, yf - y);
-      }
-      // Offline first: disk-cached tile/image (auto-cached on earlier
-      // use or pre-downloaded in Settings) works with no internet.
+      final yf = ((1 - log(tan(lr) + 1 / cos(lr)) / pi) / 2 * n)
+          .clamp(0.0, n - 0.001)
+          .toDouble();
+      // The composite is centered on this exact spot, so (like
+      // Google) it is keyed by rounded coordinates, not by tile.
+      final key =
+          '$provider/${s.mapType}/$_mapZoom/${lat.toStringAsFixed(4)},${lon.toStringAsFixed(4)}';
       final layer = OfflineMapService.layerFor(s);
-      Future<(ui.Image, double, double)?> decode(
-          List<int> bytes, (double, double) pin,
-          {bool cache = true}) async {
-        try {
-          final f =
-              await (await ui.instantiateImageCodec(Uint8List.fromList(bytes)))
-                  .getNextFrame();
-          final result = (f.image, pin.$1, pin.$2);
-          // Only z16/Google results go in the memory cache: its pin
-          // recomputation assumes a z16 tile.
-          if (cache) {
-            if (_tileCache.length > 24) _tileCache.clear();
-            _tileCache[key] = result;
-          }
-          return result;
-        } catch (_) {
-          return null;
+      final hit = _tileCache[key];
+      if (hit != null) {
+        if (_tileCacheStale.contains(key)) {
+          _revalidate(
+              layer,
+              () => provider == 2
+                  ? _googleOnline(lat, lon, s, key, const Duration(seconds: 8))
+                      .then((r) => r != null)
+                  : _upgradeTiles(layer, xf, yf, s, key));
         }
+        return hit;
       }
 
       if (provider == 2) {
+        // Disk image first (works offline, pin centered), but it may
+        // be a z16 image cached by an older version under the same
+        // path, so serve it as stale and upgrade to z17 in the
+        // background; with nothing cached, fetch z17 now.
         final cached = await OfflineMapService.readGoogle(lat, lon, s.mapType);
-        if (cached != null) {
-          final hit = await decode(cached, (0.5, 0.5));
-          if (hit != null) return hit;
+        final img = cached == null ? null : await _decode(cached);
+        if (img != null) {
+          final result = (img, 0.5, 0.5);
+          _cacheTile(key, result, true);
+          _revalidate(
+              layer,
+              () => _googleOnline(lat, lon, s, key, const Duration(seconds: 8))
+                  .then((r) => r != null));
+          return result;
         }
-      } else {
-        // Exact z16 tile first, then lower zooms (area downloads of a
-        // big radius top out below z16) with the pin recomputed inside
-        // whichever tile is found.
-        for (var z2 = z; z2 >= OfflineMapService.minZoom; z2--) {
-          final scale = (1 << (z - z2)).toDouble();
-          final xf2 = xf / scale, yf2 = yf / scale;
-          final maxT = (1 << z2) - 1;
-          final x2 = xf2.floor().clamp(0, maxT);
-          final y2 = yf2.floor().clamp(0, maxT);
-          final cached = await OfflineMapService.readTile(layer, z2, x2, y2);
-          if (cached == null) continue;
-          final hit =
-              await decode(cached, (xf2 - x2, yf2 - y2), cache: z2 == z);
-          if (hit != null) return hit;
-          // Corrupt image data: drop it and keep looking / go online.
-          try {
-            await (await OfflineMapService.tileFile(layer, z2, x2, y2))
-                .delete();
-          } catch (_) {}
+        return _googleOnline(lat, lon, s, key, netTimeout);
+      }
+
+      // Disk first, best available: complete z17, else complete
+      // lower zoom (offline area downloads top out at z16), else the
+      // highest partial composite whose pin tile is cached. Anything
+      // short of complete z17 serves instantly as stale while a
+      // background fetch upgrades it, so an offline z17 miss never
+      // delays or loses the map.
+      (ui.Image, double, double)? partial;
+      for (var z2 = _mapZoom; z2 >= OfflineMapService.minZoom; z2--) {
+        final comp = await _composite(layer, z2, xf, yf, online: false);
+        if (comp == null) continue;
+        final result = (comp.$1, 0.5, 0.5);
+        if (comp.$2) {
+          partial?.$1.dispose();
+          _cacheTile(key, result, z2 != _mapZoom);
+          if (z2 != _mapZoom) {
+            _revalidate(layer, () => _upgradeTiles(layer, xf, yf, s, key));
+          }
+          return result;
+        }
+        if (partial == null) {
+          partial = result;
+        } else {
+          comp.$1.dispose();
         }
       }
-      // Online fetch (also auto-caches to disk for offline reuse).
-      if (provider == 2) {
-        final url = Uri.https('maps.googleapis.com', '/maps/api/staticmap', {
-          'center': '$lat,$lon',
-          'zoom': '$z',
-          'size': '256x256',
-          'scale': '2',
-          'maptype': s.mapType == 1 ? 'hybrid' : 'roadmap',
-          'key': s.googleKey.trim(),
-        });
-        final r = await http.get(url, headers: {
-          'User-Agent': OfflineMapService.userAgent
-        }).timeout(netTimeout);
-        if (r.statusCode != 200) return null; // don't cache failures
-        await OfflineMapService.writeGoogle(lat, lon, s.mapType, r.bodyBytes);
-        return decode(r.bodyBytes, (0.5, 0.5));
+      if (partial != null) {
+        _cacheTile(key, partial, true);
+        _revalidate(layer, () => _upgradeTiles(layer, xf, yf, s, key));
+        return partial;
       }
-      final bytes = await OfflineMapService.fetchTileBytes(layer, z, x, y,
-          cartoKey: s.cartoKey, timeout: netTimeout);
-      if (bytes == null) return null;
-      return decode(bytes, (xf - x, yf - y));
+      // Nothing cached at any zoom: fetch z17 online now (also
+      // auto-caches the tiles to disk for offline reuse). A partial
+      // result still centers the pin over the backdrop.
+      var comp = await _composite(layer, _mapZoom, xf, yf,
+          online: true, cartoKey: s.cartoKey, timeout: netTimeout);
+      if (comp == null || !comp.$2) {
+        // z17 unavailable here: prefer a complete z16 composite
+        // over a partial z17 backdrop.
+        final lower = await _composite(layer, _mapZoom - 1, xf, yf,
+            online: true, cartoKey: s.cartoKey, timeout: netTimeout);
+        if (lower != null && lower.$2) {
+          comp?.$1.dispose();
+          comp = (lower.$1, false); // complete z16, but stale vs z17
+        } else {
+          lower?.$1.dispose();
+        }
+      }
+      if (comp == null) return null;
+      final result = (comp.$1, 0.5, 0.5);
+      _cacheTile(key, result, !comp.$2);
+      if (!comp.$2) {
+        // Just tried online; back off before the next upgrade try.
+        _revalidateAfter[layer] =
+            DateTime.now().add(const Duration(seconds: 30));
+      }
+      return result;
     } catch (_) {
       return null;
     }

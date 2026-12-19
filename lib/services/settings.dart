@@ -22,7 +22,7 @@ class Settings extends ChangeNotifier {
   int stampOrientation = 0; // 0 auto, 1 portrait, 2 landscape
   int addressMode = 0; // 0 auto detect, 1 manual
   int mapProvider = 0; // 0 OpenStreetMap, 1 Carto Voyager, 2 Google Maps
-  int aspectRatio = 3; // 0 = 1:1, 1 = 4:3, 2 = 16:9, 3 = Full
+  int aspectRatio = 2; // default 16:9 // 0 = 1:1, 1 = 4:3, 2 = 16:9, 3 = Full
   int intervalSec = 0; // interval shooting seconds, 0 = off
   int mapType = 0; // 0 street, 1 satellite
   int stampTemplate =

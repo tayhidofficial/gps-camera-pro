@@ -11,7 +11,7 @@ import 'settings.dart';
 /// Layers: `osm_0` OpenStreetMap street, `esri_1` Esri World Imagery
 /// satellite, `carto_0` Carto Voyager (user's free key), `google_0` /
 /// `google_1` Google Static Maps centred images (user's own key, cached
-/// by rounded coordinates under `google_<type>/16/<lat>_<lon>.png`).
+/// by rounded coordinates under `google_<type>/17/<lat>_<lon>.png`).
 ///
 /// Every tile the stamp/gallery uses is auto-cached here, so revisiting
 /// an area works with no internet. "Download this area" pre-fetches
@@ -20,7 +20,7 @@ import 'settings.dart';
 /// allow bulk offline download — their tiles are only auto-cached as
 /// they are used).
 class OfflineMapService {
-  static const userAgent = 'GPSCameraPro/2.0.1';
+  static const userAgent = 'GPSCameraPro/2.0.2';
   static const maxDownloadTiles = 600;
   static const minZoom = 13;
   static const maxZoom = 16;
@@ -56,7 +56,7 @@ class OfflineMapService {
   static Future<File> googleFile(double lat, double lon, int mapType) async {
     String fmt(double v) =>
         v.toStringAsFixed(4).replaceAll('-', 'm').replaceAll('.', '_');
-    return File('${(await root()).path}/google_${mapType == 1 ? 1 : 0}/16/'
+    return File('${(await root()).path}/google_${mapType == 1 ? 1 : 0}/17/'
         '${fmt(lat)}_${fmt(lon)}.png');
   }
 

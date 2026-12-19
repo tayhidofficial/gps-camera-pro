@@ -16,7 +16,7 @@ class ApiTestResult {
 /// does, so "Connected" means the stamp will really get tiles.
 class MapApiService {
   static const _timeout = Duration(seconds: 8);
-  static const _headers = {'User-Agent': 'GPSCameraPro/2.0.1'};
+  static const _headers = {'User-Agent': 'GPSCameraPro/2.0.2'};
 
   /// Carto Voyager raster tile over Rajshahi (z14). Success is
   /// 200 image/png. (Checked 2026-12-18: Carto's CDN currently serves
