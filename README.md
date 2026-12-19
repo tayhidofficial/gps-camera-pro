@@ -1,7 +1,7 @@
 # GPS Camera Pro
-GPS stamp camera for Android — current version **v2.0.1**. Free, open source, No Ads, no account, no tracking. Instant photo capture with background GPS stamping, video recording, ultrawide/zoom dial, address, lat/lon, Plus Code, compass, sensors, weather/AQI, street/satellite mini map, 10 stamp templates with a live Stamp Editor, QR location code, company logo, EXIF metadata, KML + PDF reports, gallery map/search and a home-screen widget.
+GPS stamp camera for Android — current version **v2.0.2**. Free, open source, No Ads, no account, no tracking. Instant photo capture with background GPS stamping, video recording, ultrawide/zoom dial, address, lat/lon, Plus Code, compass, sensors, weather/AQI, street/satellite mini map, 10 stamp templates with a live Stamp Editor, QR location code, company logo, EXIF metadata, KML + PDF reports, gallery map/search and a home-screen widget.
 
-- Download: [GPSCameraPro.apk (v2.0.1)](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.1/GPSCameraPro.apk) · [All releases](https://github.com/tayhidofficial/gps-camera-pro/releases)
+- Download: [GPSCameraPro.apk (v2.0.2)](https://github.com/tayhidofficial/gps-camera-pro/releases/download/v2.0.2/GPSCameraPro.apk) · [All releases](https://github.com/tayhidofficial/gps-camera-pro/releases)
 - Landing page: https://tayhidofficial.github.io/gps-camera-pro/
 - Privacy: [PRIVACY.md](PRIVACY.md)
 
@@ -16,6 +16,15 @@ Developer: Md Tayhid Hasan (@tayhidofficial) — [GitHub](https://github.com/tay
 ```
 bash setup.sh && flutter pub get && dart run flutter_launcher_icons && flutter run
 ```
+
+## v2.0.2
+- Aspect-ratio viewport interface: the preview and controls now follow the selected aspect ratio cleanly
+- Live stamp preview on the camera screen, with panels brought to the front so they stay usable above the preview
+- Full-width stamp with a centered map pin and a more zoomed-in mini map
+- Settings deduplicated; About & Developer now sits on the Settings main page
+- Quick panel is camera-only; welcome-screen overlap fixed and startup blink removed
+- More reliable update check
+- Realme-style side zoom dial and further stock-camera polish
 
 ## v2.0.1
 - Gallery tap opens direct full-screen view (swipe/pinch, no popup); Open in gallery fixed

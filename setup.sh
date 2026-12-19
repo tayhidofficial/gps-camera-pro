@@ -14,6 +14,136 @@ for PERM in CAMERA RECORD_AUDIO ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION INTE
 done
 sed -i 's|android:label="[^"]*"|android:label="GPS Camera Pro"|' $M
 
+# Native splash: deep teal (#0A2E3F, the welcome screen's base colour)
+# from the very first window frame, so startup is native teal ->
+# Flutter welcome with no white/black flash. `flutter create` emits a
+# white launch_background + light LaunchTheme (and a black night
+# variant); patch every values*/styles.xml it generated, create any
+# that are missing (incl. values-v31 for the Android 12+ splash), and
+# rewrite the launch drawables. Idempotent: re-runs replace the same
+# items in place and never duplicate them.
+python3 - "$M" <<'PYEOF'
+import glob, os, re, sys
+
+TEAL = '#0A2E3F'
+BASE_ITEMS = [
+    ('android:windowBackground', '@drawable/launch_background'),
+    ('android:statusBarColor', TEAL),
+    ('android:navigationBarColor', TEAL),
+    ('android:windowLightStatusBar', 'false'),
+]
+V31_ITEMS = BASE_ITEMS + [('android:windowSplashScreenBackground', TEAL)]
+RES = 'android/app/src/main/res'
+
+# Solid-teal launch background (no placeholder bitmap to pop/flash).
+launch_bg = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<!-- Deep teal matching the welcome screen: no white/black\n'
+    '     flash between the native splash and the first frame. -->\n'
+    '<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n'
+    '    <item>\n'
+    '        <shape android:shape="rectangle">\n'
+    '            <solid android:color="%s" />\n'
+    '        </shape>\n'
+    '    </item>\n'
+    '</layer-list>\n' % TEAL
+)
+for variant in ('drawable', 'drawable-v21'):
+    d = os.path.join(RES, variant)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, 'launch_background.xml'), 'w') as f:
+        f.write(launch_bg)
+
+
+def patch_style(s, name, items, create=True):
+    """Ensure style `name` carries exactly these items (replace or
+    insert each once); create the style if the template lacks it
+    (unless create=False: variant files must not shadow the base
+    NormalTheme with a differently-parented copy)."""
+    m = re.search(r'(<style\s+name="%s"[^>]*>)(.*?)(</style>)' % name, s, re.S)
+    if not m:
+        if not create or '</resources>' not in s:
+            return s
+        block = ('    <style name="%s" '
+                 'parent="@android:style/Theme.NoTitleBar">\n' % name)
+        block += ''.join('        <item name="%s">%s</item>\n' % kv
+                         for kv in items)
+        block += '    </style>\n'
+        return s.replace('</resources>', block + '</resources>', 1)
+    open_tag, body, close = m.groups()
+    if name == 'LaunchTheme':
+        # Dark parent: a light theme can flash white before the
+        # window background draws on some OEM builds.
+        if 'parent=' in open_tag:
+            open_tag = re.sub(r'parent="[^"]*"',
+                              'parent="@android:style/Theme.NoTitleBar"',
+                              open_tag)
+        else:
+            open_tag = (open_tag[:-1] +
+                        ' parent="@android:style/Theme.NoTitleBar">')
+    for key, value in items:
+        item = '<item name="%s">%s</item>' % (key, value)
+        pat = r'<item\s+name="%s"[^>]*>.*?</item>' % re.escape(key)
+        if re.search(pat, body, re.S):
+            body = re.sub(pat, item, body, count=1, flags=re.S)
+        else:
+            body = body.rstrip() + '\n        ' + item + '\n    '
+    return s[:m.start()] + open_tag + body + close + s[m.end():]
+
+
+def items_for(path):
+    m = re.search(r'values-v(\d+)', path)
+    return V31_ITEMS if m and int(m.group(1)) >= 31 else BASE_ITEMS
+
+
+# Base styles must exist even if the template only emitted variants.
+base = os.path.join(RES, 'values', 'styles.xml')
+if not os.path.exists(base):
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    with open(base, 'w') as f:
+        f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                '</resources>\n')
+# Android 12+ splash background colour (values-v31); NormalTheme
+# still resolves from the base values, so only LaunchTheme is needed.
+v31 = os.path.join(RES, 'values-v31', 'styles.xml')
+if not os.path.exists(v31):
+    os.makedirs(os.path.dirname(v31), exist_ok=True)
+    with open(v31, 'w') as f:
+        f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                '</resources>\n')
+
+for path in sorted(glob.glob(os.path.join(RES, 'values*', 'styles.xml'))):
+    s = open(path).read()
+    items = items_for(path)
+    fixed = patch_style(s, 'LaunchTheme', items)
+    # NormalTheme takes over once Flutter starts; teal behind the
+    # surface too, so the theme switch cannot flash either. Only
+    # create it in the base values; in variant files patch it if
+    # the template put one there, never shadow the base copy.
+    fixed = patch_style(fixed, 'NormalTheme', BASE_ITEMS,
+                        create=(path == base))
+    if fixed != s:
+        open(path, 'w').write(fixed)
+
+# Manifest: activity must actually use LaunchTheme, with NormalTheme
+# as the post-launch theme (flutter create emits both; ensure them).
+manifest = sys.argv[1]
+s = open(manifest).read()
+orig = s
+if '@style/LaunchTheme' not in s:
+    s = re.sub(r'(<activity[^>]*android:name="\.MainActivity")',
+               r'\1\n            android:theme="@style/LaunchTheme"',
+               s, count=1)
+if 'io.flutter.embedding.android.NormalTheme' not in s \
+        and '</activity>' in s:
+    meta = ('<meta-data\n'
+            '                android:name="io.flutter.embedding.android.NormalTheme"\n'
+            '                android:resource="@style/NormalTheme" />\n        ')
+    s = s.replace('</activity>', meta + '</activity>', 1)
+if s != orig:
+    open(manifest, 'w').write(s)
+PYEOF
+
 # Safety net: plugins compiled against an old Android API get compileSdk 35
 mkdir -p ~/.gradle/init.d
 cat > ~/.gradle/init.d/compilesdk.gradle <<'GRADLE'

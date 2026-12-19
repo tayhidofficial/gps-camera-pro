@@ -1,3 +1,28 @@
+## GPS Camera Pro v2.0.2
+
+Camera-interface, stamp and startup fixes from real phone testing — closer to the stock camera, with the stamp exactly as previewed.
+
+### Fixed / improved
+- **Aspect-ratio viewport interface** — the camera viewport and its controls now follow the selected aspect ratio cleanly, instead of the preview and interface disagreeing about the frame.
+- **Live stamp preview** — the stamp is previewed live on the camera screen, so what you see before capture is what gets stamped on the photo.
+- **Panels in front** — camera panels now render in front of the preview and stamp, staying fully visible and tappable when opened.
+- **Deduplicated settings** — repeated settings entries were removed, so each option now lives in one place only.
+- **Full-width stamp, centered pin, more zoomed map** — the stamp spans the full photo width, the mini-map pin sits centered on your position, and the map is zoomed in further for clearer local detail.
+- **Quick panel is camera-only** — the quick panel now holds camera options only, with non-camera items moved out of it.
+- **Welcome overlap fixed** — welcome-screen elements no longer overlap each other.
+- **Reliable update check** — the startup check for a newer release is more dependable, so an available update is not missed.
+- **No startup blink** — the brief blink/flash during startup is gone; the welcome screen hands over to the camera cleanly.
+- **Realme-style side zoom dial** — zoom now uses a side dial in the style of the Realme stock camera, alongside the lens chips.
+- **Stock-camera polish** — further refinements to the camera interface to match stock-camera behaviour and feel.
+- **About & Developer on the Settings main page** — About & Developer is now reachable directly from the main Settings page.
+- **16:9 default aspect** — fresh installs start in 16:9 like the stock camera; your saved choice is kept.
+- **Logo opens About** — tapping the app logo on the camera screen opens About & Developer.
+
+### Install
+1. Download `GPSCameraPro.apk` from the **Assets** section below.
+2. Open the file and allow **Install unknown apps** if Android asks.
+3. Allow **Camera** and **Location** when the app starts (microphone only for video).
+
 ## GPS Camera Pro v2.0.1
 
 Fixes from real phone testing — smoother, faster, stock-camera feel.
