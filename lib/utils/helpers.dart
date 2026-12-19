@@ -77,7 +77,7 @@ Timer? _topMessageTimer;
 
 /// Non-blocking banner pinned to the top of the screen (instead of a
 /// bottom SnackBar, which is easy to miss / hidden behind controls).
-/// Auto-dismisses after a few seconds; tap to dismiss sooner. A new
+/// Auto-dismisses after a few seconds; tap or swipe left/right to dismiss sooner. A new
 /// message replaces any banner still showing.
 void showTopMessage(BuildContext context, String message,
     {bool error = false}) {
@@ -106,29 +106,37 @@ void showTopMessage(BuildContext context, String message,
       right: 16,
       child: Material(
         color: Colors.transparent,
-        child: GestureDetector(
-          onTap: dismiss,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            decoration: BoxDecoration(
-              color: error ? Colors.red.shade700 : const Color(0xFF1F2937),
-              borderRadius: BorderRadius.circular(12),
-              boxShadow: const [
-                BoxShadow(
-                    color: Colors.black38, blurRadius: 10, offset: Offset(0, 4))
-              ],
-            ),
-            child: Row(children: [
-              Icon(error ? Icons.error_outline : Icons.check_circle_outline,
-                  color: Colors.white, size: 20),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(message,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontSize: 14)),
+        child: Dismissible(
+          key: const ValueKey('top-message'),
+          direction: DismissDirection.horizontal,
+          onDismissed: (_) => dismiss(),
+          child: GestureDetector(
+            onTap: dismiss,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: error ? Colors.red.shade700 : const Color(0xFF1F2937),
+                borderRadius: BorderRadius.circular(12),
+                boxShadow: const [
+                  BoxShadow(
+                      color: Colors.black38,
+                      blurRadius: 10,
+                      offset: Offset(0, 4))
+                ],
               ),
-            ]),
+              child: Row(children: [
+                Icon(error ? Icons.error_outline : Icons.check_circle_outline,
+                    color: Colors.white, size: 20),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(message,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style:
+                          const TextStyle(color: Colors.white, fontSize: 14)),
+                ),
+              ]),
+            ),
           ),
         ),
       ),
