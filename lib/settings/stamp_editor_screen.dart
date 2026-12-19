@@ -15,7 +15,6 @@ class StampEditorScreen extends StatefulWidget {
 class _StampEditorScreenState extends State<StampEditorScreen> {
   final _author = TextEditingController(text: settings.author);
   final _note = TextEditingController(text: settings.note);
-  final _watermark = TextEditingController(text: settings.watermarkText);
 
   static const _templates = <(int, String, IconData, String)>[
     (0, 'Classic', Icons.view_agenda_outlined, 'Balanced map + info card'),
@@ -64,7 +63,6 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
     settings.save();
     _author.dispose();
     _note.dispose();
-    _watermark.dispose();
     super.dispose();
   }
 
@@ -220,37 +218,33 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
             ]),
           );
 
-    final wmLabel = s.showWatermark ? s.watermarkText.trim() : '';
-    final watermark = (wmLabel.isEmpty && !s.showLogo)
-        ? const SizedBox.shrink()
-        : Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.45),
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              if (s.showLogo) ...[
-                s.companyLogoPath.isNotEmpty &&
-                        File(s.companyLogoPath).existsSync()
-                    ? Image.file(File(s.companyLogoPath),
-                        width: 18, height: 18, fit: BoxFit.contain)
-                    : Image.asset('assets/logos/logo.png',
-                        width: 18, height: 18),
-                if (wmLabel.isNotEmpty) const SizedBox(width: 6),
-              ],
-              if (wmLabel.isNotEmpty)
-                Flexible(
-                  child: Text(wmLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold)),
-                ),
-            ]),
-          );
+    const wmLabel = 'GPS Camera Pro';
+    final watermark = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        if (s.showLogo) ...[
+          s.companyLogoPath.isNotEmpty && File(s.companyLogoPath).existsSync()
+              ? Image.file(File(s.companyLogoPath),
+                  width: 18, height: 18, fit: BoxFit.contain)
+              : Image.asset('assets/logos/logo.png', width: 18, height: 18),
+          if (wmLabel.isNotEmpty) const SizedBox(width: 6),
+        ],
+        if (wmLabel.isNotEmpty)
+          Flexible(
+            child: Text(wmLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold)),
+          ),
+      ]),
+    );
 
     final left = s.stampPosition == 0 || s.stampPosition == 2;
     final top = s.stampPosition >= 2;
@@ -281,16 +275,8 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
                     const Icon(Icons.qr_code_2, size: 48, color: Colors.black),
               ),
             ),
-          Positioned(
-            left: 10,
-            right: 10,
-            top: top ? null : 10,
-            bottom: top ? 10 : null,
-            child: Align(
-              alignment: left ? Alignment.centerRight : Alignment.centerLeft,
-              child: watermark,
-            ),
-          ),
+          // Fixed watermark: always top-right.
+          Positioned(right: 10, top: 10, child: watermark),
         ]),
       ),
     );
@@ -638,7 +624,6 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
     );
     if (ok == true && mounted) {
       _set(() => settings.resetStampDefaults());
-      _watermark.text = settings.watermarkText;
     }
   }
 
@@ -832,7 +817,6 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
           _sw('Logo / company logo', s.showLogo, (v) => s.showLogo = v),
           _sw('Author', s.showAuthor, (v) => s.showAuthor = v),
           _sw('Note', s.showNote, (v) => s.showNote = v),
-          _sw('Watermark text', s.showWatermark, (v) => s.showWatermark = v),
         ]),
         _h('Field order (drag to reorder)'),
         _card([
@@ -873,15 +857,6 @@ class _StampEditorScreenState extends State<StampEditorScreen> {
               decoration:
                   const InputDecoration(labelText: 'Note / custom text'),
               onChanged: (v) => _set(() => s.note = v, save: false),
-              onSubmitted: (_) => s.save(),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
-            child: TextField(
-              controller: _watermark,
-              decoration: const InputDecoration(labelText: 'Watermark text'),
-              onChanged: (v) => _set(() => s.watermarkText = v, save: false),
               onSubmitted: (_) => s.save(),
             ),
           ),
