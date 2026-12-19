@@ -1560,7 +1560,7 @@ class _CameraScreenState extends State<CameraScreen>
             curve: Curves.easeOut,
             child: AnimatedOpacity(
               opacity: open ? 1 : 0,
-              duration: const Duration(milliseconds: 180),
+              duration: const Duration(milliseconds: 220),
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxHeight: size.height * 0.56),
                 child: SingleChildScrollView(child: panel),
@@ -1809,7 +1809,7 @@ class _CameraScreenState extends State<CameraScreen>
           return Container(
             decoration: BoxDecoration(
               color: Colors.black.withValues(alpha: .38),
-              borderRadius: BorderRadius.circular(22),
+              borderRadius: BorderRadius.circular(26),
             ),
             child: Column(children: [
               const SizedBox(height: 7),
@@ -2168,14 +2168,14 @@ class _CameraScreenState extends State<CameraScreen>
             behavior: HitTestBehavior.opaque,
             onTap: () => _goStop(stop),
             child: Container(
-              width: 56,
+              width: 48,
               height: 44,
               alignment: align,
               child: Text(text,
                   style: const TextStyle(
                       color: Colors.white,
                       fontSize: 16,
-                      fontWeight: FontWeight.w600)),
+                      fontWeight: FontWeight.w500)),
             ),
           );
         }
@@ -2195,30 +2195,28 @@ class _CameraScreenState extends State<CameraScreen>
             duration: const Duration(milliseconds: 200),
             curve: Curves.easeOut,
             child: AnimatedScale(
-              scale: _dialActive ? 0.92 : 1,
-              duration: const Duration(milliseconds: 240),
+              scale: _dialActive ? 0.96 : 1,
+              duration: const Duration(milliseconds: 260),
               curve: Curves.easeOutBack,
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 5),
                 child: Center(
                   child: SizedBox(
-                    width: 252,
-                    height: 56,
+                    width: 268,
+                    height: 68,
                     child: Stack(alignment: Alignment.center, children: [
                       // Glass pill bar.
                       ClipRRect(
-                        borderRadius: BorderRadius.circular(24),
+                        borderRadius: BorderRadius.circular(26),
                         child: BackdropFilter(
-                          filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
                           child: Container(
-                            width: 252,
-                            height: 46,
-                            padding: const EdgeInsets.symmetric(horizontal: 18),
+                            width: 268,
+                            height: 52,
+                            padding: const EdgeInsets.symmetric(horizontal: 26),
                             decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: .38),
-                              borderRadius: BorderRadius.circular(24),
-                              border: Border.all(
-                                  color: Colors.white.withValues(alpha: .08)),
+                              color: Colors.black.withValues(alpha: .12),
+                              borderRadius: BorderRadius.circular(22),
                             ),
                             child: Row(
                                 mainAxisAlignment:
@@ -2242,32 +2240,26 @@ class _CameraScreenState extends State<CameraScreen>
                         child: AnimatedSwitcher(
                           duration: const Duration(milliseconds: 180),
                           transitionBuilder: (child, anim) => ScaleTransition(
-                            scale: Tween<double>(begin: .82, end: 1).animate(
+                            scale: Tween<double>(begin: .88, end: 1).animate(
                                 CurvedAnimation(
                                     parent: anim, curve: Curves.easeOutBack)),
                             child: child,
                           ),
                           child: Container(
                             key: ValueKey(label),
-                            width: 56,
-                            height: 56,
+                            width: 62,
+                            height: 62,
                             alignment: Alignment.center,
                             decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: .92),
+                              color: Colors.black.withValues(alpha: .88),
                               shape: BoxShape.circle,
-                              boxShadow: [
-                                BoxShadow(
-                                    color: Colors.black.withValues(alpha: .35),
-                                    blurRadius: 10,
-                                    offset: const Offset(0, 2)),
-                              ],
                             ),
                             child: Text(label,
                                 maxLines: 1,
                                 style: const TextStyle(
-                                    color: Color(0xFFFFC400),
-                                    fontSize: 17,
-                                    fontWeight: FontWeight.w800)),
+                                    color: Color(0xFFFFB800),
+                                    fontSize: 17.5,
+                                    fontWeight: FontWeight.w700)),
                           ),
                         ),
                       ),
@@ -2942,7 +2934,7 @@ class _ZoomArcPainter extends CustomPainter {
   /// like one continuous control.
   static const double anglePerLog = 0.62;
 
-  static const _yellow = Color(0xFFFFD60A);
+  static const _yellow = Color(0xFFFFB800);
 
   /// Angle of focal value [z] on the rotating dial: 0 (apex) when
   /// [z] is the current zoom, negative (left) below it, positive
@@ -2963,7 +2955,7 @@ class _ZoomArcPainter extends CustomPainter {
 
   /// Width of the arc band (stock: a thin curved strip, the
   /// center inside it stays transparent).
-  static const double bandW = 48;
+  static const double bandW = 40;
 
   @override
   void paint(Canvas c, Size size) {
@@ -2982,7 +2974,7 @@ class _ZoomArcPainter extends CustomPainter {
         pi,
         false,
         Paint()
-          ..color = Colors.black.withValues(alpha: 0.72)
+          ..color = Colors.black.withValues(alpha: 0.58)
           ..style = PaintingStyle.stroke
           ..strokeWidth = bandW);
     // Hairline edges so the band reads against bright scenes.
@@ -2993,7 +2985,7 @@ class _ZoomArcPainter extends CustomPainter {
           pi,
           false,
           Paint()
-            ..color = Colors.white.withValues(alpha: 0.22)
+            ..color = Colors.white.withValues(alpha: 0.12)
             ..style = PaintingStyle.stroke
             ..strokeWidth = 1);
     }
@@ -3002,21 +2994,21 @@ class _ZoomArcPainter extends CustomPainter {
     // arc, rotating with the dial. One tick every ~4.6% of zoom;
     // longer every 5th / 10th. Ticks occupy the outer part of
     // the band; labels sit inside them (below).
-    const step = 0.045;
+    const step = 0.04;
     final kMin = (log(minZoom) / step).ceil();
     final kMax = (log(max(maxZoom, minZoom * 1.01)) / step).floor();
     final tick = Paint()
-      ..color = Colors.white54
-      ..strokeWidth = 1.6
+      ..color = Colors.white.withValues(alpha: 0.55)
+      ..strokeWidth = 1.3
       ..strokeCap = StrokeCap.round;
     final majorTick = Paint()
       ..color = Colors.white
-      ..strokeWidth = 2.2
+      ..strokeWidth = 1.8
       ..strokeCap = StrokeCap.round;
     for (var k = kMin; k <= kMax; k++) {
       final theta = anglePerLog * (k * step - log(zoom));
       if (theta.abs() > 1.52) continue; // past the band's ends
-      final len = k % 10 == 0 ? 15.0 : (k % 5 == 0 ? 11.0 : 7.0);
+      final len = k % 10 == 0 ? 13.0 : (k % 5 == 0 ? 9.0 : 6.0);
       c.drawLine(at(theta, radius - 3 - len), at(theta, radius - 3),
           k % 5 == 0 ? majorTick : tick);
     }
@@ -3033,22 +3025,22 @@ class _ZoomArcPainter extends CustomPainter {
       _text(
           c,
           _focal(z),
-          at(theta, radius - bandW + 15),
+          at(theta, radius - bandW + 13),
           TextStyle(
               color: near ? _yellow : Colors.white,
-              fontSize: 13,
-              fontWeight: FontWeight.bold));
+              fontSize: 12,
+              fontWeight: FontWeight.w600));
     }
 
     // Fixed yellow indicator in the tick zone at the apex (stops
     // short of the label zone so it never strikes through a
     // focal label sitting at the apex).
     c.drawLine(
-        at(0, radius - 21),
+        at(0, radius - 18),
         at(0, radius - 2),
         Paint()
           ..color = _yellow
-          ..strokeWidth = 3.5
+          ..strokeWidth = 3
           ..strokeCap = StrokeCap.round);
     // Current zoom in yellow at the top-center, just inside the
     // apex (transparent center), on a small dark pill so it
@@ -3057,10 +3049,10 @@ class _ZoomArcPainter extends CustomPainter {
       text: TextSpan(
           text: label,
           style: const TextStyle(
-              color: _yellow, fontSize: 27, fontWeight: FontWeight.bold)),
+              color: _yellow, fontSize: 24, fontWeight: FontWeight.w700)),
       textDirection: TextDirection.ltr,
     )..layout();
-    final labelCenter = Offset(center.dx, bandW + 30);
+    final labelCenter = Offset(center.dx, bandW + 26);
     c.drawRRect(
         RRect.fromRectAndRadius(
             Rect.fromCenter(
@@ -3068,14 +3060,14 @@ class _ZoomArcPainter extends CustomPainter {
                 width: tp.width + 26,
                 height: tp.height + 10),
             const Radius.circular(20)),
-        Paint()..color = Colors.black.withValues(alpha: 0.55));
+        Paint()..color = Colors.black.withValues(alpha: 0.45));
     tp.paint(c, labelCenter - Offset(tp.width / 2, tp.height / 2));
 
     // Fixed focal row below the arc, where the chips sit, on a
     // translucent dark strip.
     if (fixedStops.isNotEmpty) {
       final rowY = radius + focalRowH / 2;
-      final span = min(size.width - 72, fixedStops.length * 62.0);
+      final span = min(size.width - 84, fixedStops.length * 56.0);
       c.drawRRect(
           RRect.fromRectAndRadius(
               Rect.fromCenter(
@@ -3083,7 +3075,7 @@ class _ZoomArcPainter extends CustomPainter {
                   width: span + 56,
                   height: focalRowH - 4),
               const Radius.circular(18)),
-          Paint()..color = Colors.black.withValues(alpha: 0.55));
+          Paint()..color = Colors.black.withValues(alpha: 0.38));
       for (var i = 0; i < fixedStops.length; i++) {
         final z = fixedStops[i];
         final x = fixedStops.length == 1
@@ -3095,9 +3087,9 @@ class _ZoomArcPainter extends CustomPainter {
             _focal(z),
             Offset(x, rowY),
             TextStyle(
-                color: near ? _yellow : Colors.white70,
-                fontSize: 14,
-                fontWeight: FontWeight.bold));
+                color: near ? _yellow : Colors.white,
+                fontSize: 13,
+                fontWeight: FontWeight.w600));
       }
     }
   }
