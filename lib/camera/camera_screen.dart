@@ -2129,85 +2129,156 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
+  /// Idle zoom pill (boss's stock reference): a translucent dark
+  /// glass bar with the neighbouring focal stops in white at the
+  /// ends and the CURRENT zoom in yellow inside a solid black
+  /// circle overlapping the pill's centre. Pinch updates the
+  /// circle live (no arc); tapping an end stop jumps to that
+  /// lens, tapping the circle jumps to 1x, and sliding on the
+  /// pill is the only way the arc band appears. On release the
+  /// arc fades and the pill scales/fades back in.
   Widget _zoomBar() {
-    Widget chip((String, double, int) stop) {
-      final active = stop.$3 == _ultraIdx && _ultraIdx >= 0
-          ? _onUltra
-          : !_onUltra && (_zoom - stop.$2).abs() < 0.05;
-      return GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => _goStop(stop),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
-          decoration: BoxDecoration(
-            color: active ? Colors.amber : Colors.white24,
-            borderRadius: BorderRadius.circular(20),
-          ),
-          child: Text(stop.$1,
-              style: TextStyle(
-                  color: active ? Colors.black : Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13)),
-        ),
-      );
-    }
-
-    // Stock rules: tap a chip to jump (no arc flash); slide
-    // horizontally on the chips to bring up the semicircular arc
-    // and zoom smoothly -- that slide is the ONLY way the arc
-    // appears. No long-press arc, no pinch arc. While the arc is
-    // up the chips fade out under its fixed focal row (same place,
-    // no layout shift; the row still receives the slide), and on
-    // release the arc disappears back to the chips.
     return ValueListenableBuilder<double>(
       valueListenable: _zoomN,
-      builder: (context, z, child) => GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onHorizontalDragStart: (_) {
-          _dialHideTimer?.cancel();
-          _showDial();
-        },
-        onHorizontalDragUpdate: (d) => _arcDragStep(d.globalPosition, d.delta),
-        onHorizontalDragEnd: (_) => _scheduleDialHide(),
-        onHorizontalDragCancel: _scheduleDialHide,
-        child: AnimatedOpacity(
-          opacity: _dialActive ? 0 : 1,
-          duration: const Duration(milliseconds: 160),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
-            // Many zoom stops on a narrow screen scale down, not overflow.
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child:
-                  Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                for (final stop in _stops) ...[
-                  chip(stop),
-                  const SizedBox(width: 8),
-                ],
-                // Small live readout chip: this (and the active chip
-                // highlight) is all that moves during pinch zoom.
-                Container(
-                  width: 54,
-                  padding: const EdgeInsets.symmetric(vertical: 5),
-                  decoration: BoxDecoration(
-                    color: Colors.black54,
-                    borderRadius: BorderRadius.circular(20),
+      builder: (context, zoom, child) {
+        final z = _effectiveZoom;
+        // Neighbouring stops around the current zoom, stock-style:
+        // at 1.3x the pill reads 0.6 | (1.3x) | 2.
+        (String, double, int)? stopFor(double v) {
+          for (final st in _stops) {
+            if ((st.$2 - v).abs() < 0.01) return st;
+          }
+          return null;
+        }
+
+        final hasUltra = _ultraIdx >= 0 && !_onFront;
+        final (double, double) ends = z < 2
+            ? (hasUltra ? 0.6 : 1.0, _maxZoom >= 2 ? 2.0 : z)
+            : z < 5
+                ? (1.0, _maxZoom >= 5 ? 5.0 : 2.0)
+                : (2.0, _maxZoom >= 10 ? 10.0 : 5.0);
+        final left = stopFor(ends.$1);
+        final right = stopFor(ends.$2);
+        final label = _zoomLabel.replaceAll('x', '×');
+
+        Widget endLabel((String, double, int)? stop, Alignment align) {
+          if (stop == null) return const SizedBox(width: 56);
+          final text = stop.$1.replaceAll('x', '');
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _goStop(stop),
+            child: Container(
+              width: 56,
+              height: 44,
+              alignment: align,
+              child: Text(text,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600)),
+            ),
+          );
+        }
+
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onHorizontalDragStart: (_) {
+            _dialHideTimer?.cancel();
+            _showDial();
+          },
+          onHorizontalDragUpdate: (d) =>
+              _arcDragStep(d.globalPosition, d.delta),
+          onHorizontalDragEnd: (_) => _scheduleDialHide(),
+          onHorizontalDragCancel: _scheduleDialHide,
+          child: AnimatedOpacity(
+            opacity: _dialActive ? 0 : 1,
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOut,
+            child: AnimatedScale(
+              scale: _dialActive ? 0.92 : 1,
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutBack,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                child: Center(
+                  child: SizedBox(
+                    width: 252,
+                    height: 56,
+                    child: Stack(alignment: Alignment.center, children: [
+                      // Glass pill bar.
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(24),
+                        child: BackdropFilter(
+                          filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                          child: Container(
+                            width: 252,
+                            height: 46,
+                            padding: const EdgeInsets.symmetric(horizontal: 18),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: .38),
+                              borderRadius: BorderRadius.circular(24),
+                              border: Border.all(
+                                  color: Colors.white.withValues(alpha: .08)),
+                            ),
+                            child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  endLabel(left, Alignment.centerLeft),
+                                  endLabel(right, Alignment.centerRight),
+                                ]),
+                          ),
+                        ),
+                      ),
+                      // Current zoom: yellow in a solid black circle
+                      // overlapping the pill. Pops on every value
+                      // change (pinch included); tap = back to 1x.
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          final one = stopFor(max(1.0, _minZoom));
+                          if (one != null) _goStop(one);
+                        },
+                        child: AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 180),
+                          transitionBuilder: (child, anim) => ScaleTransition(
+                            scale: Tween<double>(begin: .82, end: 1).animate(
+                                CurvedAnimation(
+                                    parent: anim, curve: Curves.easeOutBack)),
+                            child: child,
+                          ),
+                          child: Container(
+                            key: ValueKey(label),
+                            width: 56,
+                            height: 56,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: .92),
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                    color: Colors.black.withValues(alpha: .35),
+                                    blurRadius: 10,
+                                    offset: const Offset(0, 2)),
+                              ],
+                            ),
+                            child: Text(label,
+                                maxLines: 1,
+                                style: const TextStyle(
+                                    color: Color(0xFFFFC400),
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w800)),
+                          ),
+                        ),
+                      ),
+                    ]),
                   ),
-                  child: Text(_zoomLabel,
-                      maxLines: 1,
-                      textAlign: TextAlign.center,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: Colors.amber,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13)),
                 ),
-              ]),
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
