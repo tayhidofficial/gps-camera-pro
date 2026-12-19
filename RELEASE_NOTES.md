@@ -1,3 +1,22 @@
+## GPS Camera Pro v2.0.3
+
+Fixes from real phone testing — smoother camera, closer maps, verified metadata.
+
+### Fixed / improved
+
+- **Panels + mode switch** — tapping VIDEO/PHOTO with the PRO or quick panel open dismisses the panel and switches mode.
+- **First video entry fixed** — no more black screen / CameraException on first entering VIDEO; smooth entry with graceful retry.
+- **Live stamp preview in VIDEO** — the stamp preview now shows in video mode too.
+- **Stock zoom dial** — big arc above the 1x/2x chips (bottom-center), slides in on drag/long-press, smooth 0.6x–max zoom, auto-hides. Side dial removed.
+- **Tap focus / long-press lock** — tap to focus with no blink; long-press locks AE/AF with a brightness slider by the focus ring; tap elsewhere to unlock.
+- **Much closer mini-map** — satellite stamp/preview map at close-up zoom with the pin centered, so the place is identifiable.
+- **Fixed watermark** — "GPS Camera Pro" always at the top-right of stamped photos; watermark customize options removed.
+- **Verified EXIF** — GPS position/altitude, address, date/time with timezone offset, accuracy, direction, speed, Plus Code, weather, magnetic field, author and software all written and parse-verified.
+- **No blink** — opening panels, options, modes, settings return and tap-focus no longer flash the preview.
+- **Swipe-dismiss alerts** — top banners can be swiped away left or right.
+- **Gallery viewer** — smoother pinch zoom and pan, double-tap zooms to the tapped point and back.
+- **Open in gallery** — MediaStore content URI first (ColorOS/Realme friendly), FileProvider fallback.
+
 ## GPS Camera Pro v2.0.2
 
 Camera-interface, stamp and startup fixes from real phone testing — closer to the stock camera, with the stamp exactly as previewed.

@@ -228,10 +228,14 @@ package $PKG
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.media.AudioManager
 import android.media.MediaActionSound
 import android.view.KeyEvent
@@ -289,8 +293,13 @@ class MainActivity : FlutterActivity() {
                             val file = if (path.isNullOrBlank()) null
                                 else File(path).canonicalFile
                             if (file != null && file.exists()) {
-                                val uri = FileProvider.getUriForFile(
-                                    this, packageName + ".fileprovider", file)
+                                // Prefer a MediaStore content:// URI:
+                                // ColorOS/Realme gallery often accepts
+                                // a FileProvider intent but shows
+                                // nothing for private app files.
+                                val uri = mediaStoreUri(file, mime)
+                                    ?: FileProvider.getUriForFile(
+                                        this, packageName + ".fileprovider", file)
                                 val view = Intent(Intent.ACTION_VIEW).apply {
                                     setDataAndType(uri, mime)
                                     addCategory(Intent.CATEGORY_DEFAULT)
@@ -359,6 +368,50 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    // Find or insert this file in MediaStore (DCIM/GPSCameraPro)
+    // and return its content:// URI; null on any failure.
+    private fun mediaStoreUri(file: File, mime: String): Uri? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        return try {
+            val isVideo = mime.startsWith("video/")
+            val collection = if (isVideo)
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            else
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val relPath = Environment.DIRECTORY_DCIM + "/GPSCameraPro/"
+            // Reuse an existing entry for this file name.
+            contentResolver.query(
+                collection, arrayOf(MediaStore.MediaColumns._ID),
+                MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " +
+                    MediaStore.MediaColumns.RELATIVE_PATH + "=?",
+                arrayOf(file.name, relPath), null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val id = c.getLong(0)
+                    return android.content.ContentUris.withAppendedId(collection, id)
+                }
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(collection, values) ?: return null
+            val out = contentResolver.openOutputStream(uri)
+            if (out == null) {
+                try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                return null
+            }
+            out.use { o -> file.inputStream().use { it.copyTo(o) } }
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            contentResolver.update(uri, values, null, null)
+            uri
+        } catch (_: Exception) {
+            null
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
