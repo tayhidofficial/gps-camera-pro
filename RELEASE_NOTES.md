@@ -1,3 +1,11 @@
+## GPS Camera Pro v2.0.4
+
+One-tap updates — the welcome screen now downloads the new version directly.
+
+### Fixed / improved
+
+- **Direct update download** — tapping **Update** in the welcome update popup starts downloading the latest `GPSCameraPro.apk` directly (via Android's browser/download manager), instead of opening the GitHub release page. The release page is only used as a fallback if the direct download can't be opened.
+
 ## GPS Camera Pro v2.0.3
 
 Fixes from real phone testing — smoother camera, closer maps, verified metadata.
