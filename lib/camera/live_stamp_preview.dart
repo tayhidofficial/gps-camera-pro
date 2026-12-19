@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -14,7 +13,8 @@ import '../utils/helpers.dart';
 
 /// Live, on-viewfinder rendering of the stamp that will be burned into
 /// the next photo. Mirrors `StampService.render` (same templates, field
-/// toggles/order, panel theme/accent, position, watermark and QR rules)
+/// toggles/order, panel theme/accent, position, fixed top-right
+/// watermark and QR rules)
 /// and the Stamp Editor preview's design language, but with the real
 /// current [StampData] instead of sample text.
 ///
@@ -89,12 +89,13 @@ class LiveStampPreview extends StatelessWidget {
 
     final panel = _panel(st, tpl, panelW);
 
-    // Watermark: corner opposite the panel (both axes), as rendered.
-    final wmLabel = s.showWatermark ? s.watermarkText.trim() : '';
-    final showWm = wmLabel.isNotEmpty || s.showLogo;
-    // QR overlay for templates 4/5/7/8/9: same side as the panel,
-    // opposite end vertically (0-3 carry it in the chips column,
-    // 6 forces its own big QR inside the panel).
+    // Fixed watermark: app logo + 'GPS Camera Pro', always, single
+    // pill at the top-right, as rendered — ignores showWatermark /
+    // watermarkText / showLogo / company logo and stamp position.
+    // QR overlay for templates 4/5/7/8/9: left side, opposite end
+    // vertically from the panel, so it never collides with the
+    // watermark (0-3 carry it in the chips column, 6 forces its
+    // own big QR inside the panel).
     final showQrOverlay = s.showQr && tpl >= 4 && tpl != 6;
     final qrS = 150 * u;
 
@@ -109,25 +110,20 @@ class LiveStampPreview extends StatelessWidget {
       ),
       if (showQrOverlay)
         Positioned(
-          left: leftSide ? margin : null,
-          right: leftSide ? null : margin,
+          left: margin,
           top: atTop ? null : margin + topInset,
           bottom: atTop ? margin + bottomInset : null,
           child: _QrBox(lat: d.lat, lon: d.lon, size: qrS),
         ),
-      if (showWm)
-        Positioned(
-          left: leftSide ? null : margin,
-          right: leftSide ? margin : null,
-          top: atTop ? null : margin + topInset,
-          bottom: atTop ? margin + bottomInset : null,
-          child: _watermark(st, wmLabel, w - 2 * margin),
-        ),
+      Positioned(
+        right: margin,
+        top: margin + topInset,
+        child: _watermark(st, 'GPS Camera Pro', w - 2 * margin),
+      ),
     ]);
   }
 
   Widget _watermark(_StampStyle st, String label, double maxW) {
-    final s = st.s;
     final logoS = 30 * st.u;
     return Container(
       constraints: BoxConstraints(maxWidth: maxW),
@@ -137,24 +133,18 @@ class LiveStampPreview extends StatelessWidget {
         borderRadius: BorderRadius.circular(21 * st.u),
       ),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
-        if (s.showLogo) ...[
-          s.companyLogoPath.isNotEmpty && File(s.companyLogoPath).existsSync()
-              ? Image.file(File(s.companyLogoPath),
-                  width: logoS, height: logoS, fit: BoxFit.contain)
-              : Image.asset('assets/logos/logo.png',
-                  width: logoS, height: logoS, fit: BoxFit.contain),
-          if (label.isNotEmpty) SizedBox(width: 8 * st.u),
-        ],
-        if (label.isNotEmpty)
-          Flexible(
-            child: Text(label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 20 * st.u,
-                    fontWeight: FontWeight.bold)),
-          ),
+        Image.asset('assets/logos/logo.png',
+            width: logoS, height: logoS, fit: BoxFit.contain),
+        SizedBox(width: 8 * st.u),
+        Flexible(
+          child: Text(label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 20 * st.u,
+                  fontWeight: FontWeight.bold)),
+        ),
       ]),
     );
   }
@@ -868,12 +858,18 @@ class _CompassPainter extends CustomPainter {
       old.heading != heading || old.text != text || old.u != u;
 }
 
-/// Map thumbnail from the same disk-cached z17 tile the stamp uses.
-/// Fetches at most once per tile (disk first, then one network request
-/// that also warms the stamp's cache); rebuilds never refetch. Google
-/// static images are read from cache only — the camera's prefetch warms
-/// them, and a miss retries a few times before settling on the
-/// placeholder.
+/// Map thumbnail at the stamp's target zoom (z18 satellite/street,
+/// see OfflineMapService.mapZoomFor), pin at the exact center.
+/// Stitches the 1-4 tiles the visible window overlaps (disk first,
+/// then one parallel network fetch that also warms the stamp's
+/// cache), so a pin near a tile edge never shows a blank side.
+/// Offline with only a lower zoom cached (z17/z16 area downloads),
+/// that tile is crop-scaled to the same framing — pin still
+/// centered, only sharpness drops — and a background retry upgrades
+/// to the target zoom. Google static images are read from the
+/// zoom-keyed disk cache only (the camera's prefetch warms them),
+/// with the same lower-zoom crop-scaled fallback. Rebuilds never
+/// refetch: loads key on layer/zoom/visible tile range.
 class _MapThumb extends StatefulWidget {
   final double lat, lon, width, height, radius;
   final Settings settings;
@@ -891,37 +887,72 @@ class _MapThumb extends StatefulWidget {
 }
 
 class _MapThumbState extends State<_MapThumb> {
-  static const _z = 17;
-  Uint8List? _bytes;
+  // Tile-layer result: (bytes, tileX, tileY) at [_zoomUsed], tile
+  // coords unwrapped (x may exceed the grid at the antimeridian).
+  List<(Uint8List, int, int)> _tiles = const [];
+  // Google result: one centered static image at [_zoomUsed].
+  Uint8List? _googleBytes;
   String _key = '';
-  double _pinX = 0.5, _pinY = 0.5;
+  // Zoom the current image came from, and the target zoom its
+  // framing matches; their difference drives the crop scaling.
+  int _zoomUsed = OfflineMapService.satelliteZoom;
+  int _frameZoom = OfflineMapService.satelliteZoom;
+  // Fractional tile coords of the pin at [_zoomUsed].
+  double _xf = 0, _yf = 0;
+  int _expectedTiles = 0;
+  bool _complete = false;
   Timer? _retry;
   int _retries = 0;
+
+  int get _targetZoom => OfflineMapService.mapZoomFor(widget.settings);
+
+  /// Digital crop for a lower-zoom fallback, capped at 4x (z16
+  /// equivalent) exactly as in the stamp composite.
+  double get _cropScale => min(1 << (_frameZoom - _zoomUsed), 4).toDouble();
+
+  /// On-screen size of one source tile (or the Google image): the
+  /// visible window is 1/1.6 of a target-zoom tile across, a
+  /// close-up matching the stamped photo's framing.
+  double get _tileDisplay =>
+      max(widget.width, widget.height) * 1.6 * _cropScale;
 
   String get _tileKey {
     final s = widget.settings;
     final layer = OfflineMapService.layerFor(s);
+    final z = _targetZoom;
     if (OfflineMapService.isGoogle(layer)) {
-      return '$layer/${widget.lat.toStringAsFixed(4)}_'
+      return '$layer/$z/${widget.lat.toStringAsFixed(4)}_'
           '${widget.lon.toStringAsFixed(4)}';
     }
-    final (xf, yf) = OfflineMapService.tileFraction(widget.lat, widget.lon, _z);
-    return '$layer/$_z/${xf.floor()}/${yf.floor()}';
+    final (xf, yf) = OfflineMapService.tileFraction(widget.lat, widget.lon, z);
+    final base = max(widget.width, widget.height) * 1.6;
+    final halfW = widget.width / 2 / base, halfH = widget.height / 2 / base;
+    return '$layer/$z/${(xf - halfW).floor()}-${(xf + halfW).floor()}/'
+        '${(yf - halfH).floor()}-${(yf + halfH).floor()}';
+  }
+
+  void _setPin(int z) {
+    final (xf, yf) = OfflineMapService.tileFraction(widget.lat, widget.lon, z);
+    // Clamp inside the tile grid (pole/antimeridian edge) so the
+    // pin tile always exists, as in the stamp composite.
+    final maxF = (1 << z) - 0.001;
+    _xf = xf.clamp(0.0, maxF).toDouble();
+    _yf = yf.clamp(0.0, maxF).toDouble();
   }
 
   @override
   void initState() {
     super.initState();
+    _zoomUsed = _frameZoom = _targetZoom;
+    _setPin(_zoomUsed);
     _load();
   }
 
   @override
   void didUpdateWidget(_MapThumb old) {
     super.didUpdateWidget(old);
-    // Pin moves with the fix even when the tile itself is unchanged.
-    final (xf, yf) = OfflineMapService.tileFraction(widget.lat, widget.lon, _z);
-    _pinX = (xf - xf.floor()).clamp(0.0, 1.0).toDouble();
-    _pinY = (yf - yf.floor()).clamp(0.0, 1.0).toDouble();
+    // Pin moves with the fix even when the tile set is unchanged.
+    _setPin(_zoomUsed);
     if (_tileKey != _key) {
       _retries = 0;
       _load();
@@ -934,46 +965,151 @@ class _MapThumbState extends State<_MapThumb> {
     super.dispose();
   }
 
+  void _scheduleRetry() {
+    if (_complete || _retries >= 3) return;
+    // Prefetch may still be warming the cache (or we just came
+    // online): retry a few times, then keep what we have.
+    _retries++;
+    _retry?.cancel();
+    _retry = Timer(const Duration(seconds: 4), () {
+      if (mounted && !_complete) _load();
+    });
+  }
+
   Future<void> _load() async {
     final key = _tileKey;
     _key = key;
     final s = widget.settings;
     final layer = OfflineMapService.layerFor(s);
-    final (xf, yf) = OfflineMapService.tileFraction(widget.lat, widget.lon, _z);
-    _pinX = (xf - xf.floor()).clamp(0.0, 1.0).toDouble();
-    _pinY = (yf - yf.floor()).clamp(0.0, 1.0).toDouble();
-    Uint8List? bytes;
+    final target = _targetZoom;
     try {
       if (OfflineMapService.isGoogle(layer)) {
-        bytes = await OfflineMapService.readGoogle(
-            widget.lat, widget.lon, s.mapType);
-        // Centered static image: pin is in the middle.
-        _pinX = 0.5;
-        _pinY = 0.5;
+        for (var z2 = target; z2 >= target - 2; z2--) {
+          final bytes = await OfflineMapService.readGoogle(
+              widget.lat, widget.lon, s.mapType,
+              zoom: z2);
+          if (bytes == null) continue;
+          if (!mounted || _key != key) return;
+          setState(() {
+            _googleBytes = bytes;
+            _tiles = const [];
+            _zoomUsed = z2;
+            _frameZoom = target;
+            _expectedTiles = 0;
+            _complete = z2 == target;
+            _setPin(z2);
+          });
+          _scheduleRetry();
+          return;
+        }
       } else {
-        final maxT = (1 << _z) - 1;
-        bytes = await OfflineMapService.fetchTileBytes(
-          layer,
-          _z,
-          xf.floor().clamp(0, maxT),
-          yf.floor().clamp(0, maxT),
-          cartoKey: s.cartoKey,
-        );
+        for (var z2 = target; z2 >= OfflineMapService.minZoom; z2--) {
+          var (xf, yf) =
+              OfflineMapService.tileFraction(widget.lat, widget.lon, z2);
+          final maxF = (1 << z2) - 0.001;
+          xf = xf.clamp(0.0, maxF).toDouble();
+          yf = yf.clamp(0.0, maxF).toDouble();
+          final crop = min(1 << (target - z2), 4).toDouble();
+          final base = max(widget.width, widget.height) * 1.6 * crop;
+          final halfW = widget.width / 2 / base;
+          final halfH = widget.height / 2 / base;
+          final n = 1 << z2;
+          final coords = <(int, int)>[
+            for (var ty = (yf - halfH).floor();
+                ty <= (yf + halfH).floor();
+                ty++)
+              if (ty >= 0 && ty < n)
+                for (var tx = (xf - halfW).floor();
+                    tx <= (xf + halfW).floor();
+                    tx++)
+                  (tx, ty),
+          ];
+          int wrapX(int tx) => ((tx % n) + n) % n;
+          // Disk first: a cached pin tile shows instantly, never
+          // held up by a neighbour's network fetch.
+          var bytes = await Future.wait([
+            for (final (tx, ty) in coords)
+              OfflineMapService.readTile(layer, z2, wrapX(tx), ty),
+          ]);
+          final pinIdx = coords.indexOf((xf.floor(), yf.floor()));
+          if ((pinIdx < 0 || bytes[pinIdx] == null) && z2 >= target - 1) {
+            // Nothing usable cached at this zoom: fetch online
+            // (target zoom, then one level down for imagery gaps).
+            // Deeper zooms are disk-only fallback, no network.
+            bytes = await Future.wait([
+              for (final (tx, ty) in coords)
+                OfflineMapService.fetchTileBytes(layer, z2, wrapX(tx), ty,
+                    cartoKey: s.cartoKey),
+            ]);
+          }
+          if (pinIdx < 0 || bytes[pinIdx] == null) continue;
+          if (!mounted || _key != key) return;
+          final tiles = <(Uint8List, int, int)>[
+            for (var i = 0; i < coords.length; i++)
+              if (bytes[i] != null) (bytes[i]!, coords[i].$1, coords[i].$2),
+          ];
+          setState(() {
+            _tiles = tiles;
+            _googleBytes = null;
+            _zoomUsed = z2;
+            _frameZoom = target;
+            _expectedTiles = coords.length;
+            _complete = z2 == target && tiles.length == coords.length;
+            _setPin(z2);
+          });
+          if (tiles.length < coords.length && z2 == target) {
+            // Fill missing neighbours in the background; the pin
+            // tile already on screen stays put meanwhile.
+            _fillMissing(key, layer, z2, coords, bytes, s.cartoKey);
+          } else {
+            _scheduleRetry();
+          }
+          return;
+        }
       }
     } catch (_) {
-      bytes = null;
+      // Fall through to the placeholder + retry below.
     }
     if (!mounted || _key != key) return;
-    setState(() => _bytes = bytes);
-    if (bytes == null && _retries < 3) {
-      // Prefetch may still be warming the cache (or we just came
-      // online): retry a few times, then keep the placeholder.
-      _retries++;
-      _retry?.cancel();
-      _retry = Timer(const Duration(seconds: 4), () {
-        if (mounted && _bytes == null) _load();
-      });
+    setState(() {
+      _tiles = const [];
+      _googleBytes = null;
+      _zoomUsed = _frameZoom = target;
+      _expectedTiles = 0;
+      _complete = false;
+      _setPin(target);
+    });
+    _scheduleRetry();
+  }
+
+  /// Background fetch of neighbour tiles missing from disk at the
+  /// target zoom; merges them in when they land (same key only).
+  Future<void> _fillMissing(String key, String layer, int z,
+      List<(int, int)> coords, List<Uint8List?> have, String cartoKey) async {
+    final n = 1 << z;
+    final missing = [
+      for (var i = 0; i < coords.length; i++)
+        if (have[i] == null) coords[i],
+    ];
+    final fetched = await Future.wait([
+      for (final (tx, ty) in missing)
+        OfflineMapService.fetchTileBytes(layer, z, ((tx % n) + n) % n, ty,
+            cartoKey: cartoKey),
+    ]);
+    if (!mounted || _key != key) return;
+    final add = <(Uint8List, int, int)>[
+      for (var i = 0; i < missing.length; i++)
+        if (fetched[i] != null) (fetched[i]!, missing[i].$1, missing[i].$2),
+    ];
+    if (add.isEmpty) {
+      _scheduleRetry();
+      return;
     }
+    setState(() {
+      _tiles = [..._tiles, ...add];
+      _complete = _zoomUsed == _frameZoom && _tiles.length >= _expectedTiles;
+    });
+    _scheduleRetry();
   }
 
   String get _attribution {
@@ -988,7 +1124,7 @@ class _MapThumbState extends State<_MapThumb> {
 
   @override
   Widget build(BuildContext context) {
-    final bytes = _bytes;
+    final tileD = _tileDisplay;
     final pin = min(widget.width, widget.height) * 0.09;
     return ClipRRect(
       borderRadius: BorderRadius.circular(widget.radius),
@@ -996,28 +1132,36 @@ class _MapThumbState extends State<_MapThumb> {
         width: widget.width,
         height: widget.height,
         child: Stack(fit: StackFit.expand, children: [
-          if (bytes != null)
-            // Tile positioned so the pin sits at the exact center,
-            // matching the stamped photo (fix 5).
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(colors: [
+                Color(0xFFBFE3D0),
+                Color(0xFF8FC7A8),
+                Color(0xFF6FB3C9),
+              ]),
+            ),
+          ),
+          if (_googleBytes != null)
+            // Centered static image, crop-scaled when it came from
+            // a lower zoom: pin in the middle either way.
             Positioned(
-              left: widget.width / 2 -
-                  _pinX * (max(widget.width, widget.height) * 1.6),
-              top: widget.height / 2 -
-                  _pinY * (max(widget.width, widget.height) * 1.6),
-              width: max(widget.width, widget.height) * 1.6,
-              height: max(widget.width, widget.height) * 1.6,
+              left: widget.width / 2 - tileD / 2,
+              top: widget.height / 2 - tileD / 2,
+              width: tileD,
+              height: tileD,
+              child: Image.memory(_googleBytes!,
+                  fit: BoxFit.fill, gaplessPlayback: true),
+            ),
+          for (final (bytes, tx, ty) in _tiles)
+            // Each tile positioned so the pin sits at the exact
+            // center of the thumbnail, matching the stamped photo.
+            Positioned(
+              left: widget.width / 2 - (_xf - tx) * tileD,
+              top: widget.height / 2 - (_yf - ty) * tileD,
+              width: tileD,
+              height: tileD,
               child:
                   Image.memory(bytes, fit: BoxFit.fill, gaplessPlayback: true),
-            )
-          else
-            const DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(colors: [
-                  Color(0xFFBFE3D0),
-                  Color(0xFF8FC7A8),
-                  Color(0xFF6FB3C9),
-                ]),
-              ),
             ),
           Positioned(
             left: widget.width / 2 - pin,
