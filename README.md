@@ -122,9 +122,7 @@ Full details: [PRIVACY.md](PRIVACY.md).
 
 **Md Tayhid Hasan** · @tayhidofficial
 
-Student developer from Bangladesh with a passion for technology, research, and open-source innovation.
-Creator of GPS Camera Pro, combining Botany and Computer Science & Technology
-to build free tools for field documentation, data collection, and digital workflows.
+Student developer from Bangladesh, combining Botany and Computer Science & Technology to document campus plant diversity and turn the campus into a living botanical classroom — free tools for field documentation, research, and learning.
 
 <a href="https://github.com/tayhidofficial"><img src="docs/assets/icon-github.png" alt="GitHub" width="52"></a>&nbsp;&nbsp;
 <a href="https://www.linkedin.com/in/tayhidofficial"><img src="docs/assets/icon-linkedin.png" alt="LinkedIn" width="52"></a>&nbsp;&nbsp;
